@@ -124,9 +124,8 @@ Run the sweep when you are ready for the full Horizons-backed workload:
 python tools/sensitivity_sweep.py --execute --max-runs 4
 ```
 
-Plan a multi-object NEO benchmark suite with hard gates for single-arc
-forecast error, reconstruction error, CAD anchor residuals, and sensitivity
-drift:
+Plan a multi-object NEO benchmark suite with hard gates for reconstruction,
+pre-cutoff forecast error, CAD anchor residuals, and sensitivity drift:
 
 ```bash
 python tools/benchmark_neos.py --dry-run
@@ -145,10 +144,20 @@ python tools/benchmark_neos.py --evaluate --include-local-outputs --allow-partia
 ```
 
 The benchmark manifest currently covers Apophis, Bennu, Didymos, Ryugu,
-Phaethon, Eros, and Itokawa with both single-arc and declared reconstruction
-profiles. The `--allow-partial` flag is intentionally explicit: without it,
-threshold evaluation requires the configured minimum number of completed NEO
-targets.
+Phaethon, Eros, and Itokawa with Tier A reconstruction and Tier B
+Horizons-pre-cutoff forecast profiles. Tier C astrometry-pre-cutoff profiles are
+included only when matching observation CSV files are supplied:
+
+```bash
+python tools/benchmark_neos.py --dry-run --astrometry-root data/astrometry --include-tier-c
+```
+
+Tier C CSV files are matched by target label or id, for example
+`data/astrometry/apophis.csv` or `data/astrometry/99942.csv`. Required columns
+are `jd_tdb` or `date_tdb`, `ra_deg`, `dec_deg`, and `observer_x_au`,
+`observer_y_au`, `observer_z_au` in the selected dynamics frame. The
+`--allow-partial` flag is intentionally explicit: without it, threshold
+evaluation requires the configured minimum number of completed NEO targets.
 
 ## Online Data Sources
 
@@ -403,23 +412,42 @@ For the supported predictor branch:
 
 Terms can be disabled for sensitivity testing, but the full model is the recommended scientific run.
 
-## Predictor Discipline
+## Forecast Tiers
 
-The default dynamics mode is:
-
-```text
-single_arc_predictor
-```
-
-That means the integration starts from a Horizons state vector and propagates forward without hidden osculating-state refreshes. The options `--state-refresh-days` and `--post-encounter-reset-days` are available for controlled reconstruction studies, but their default is `0`.
-
-If either refresh option is enabled, the report labels the mode as:
+The dynamics runner separates three trust tiers:
 
 ```text
-osculating_reconstruction
+Tier A: Reconstruction
+Uses future Horizons state refreshes.
+Purpose: interpolation/integration consistency.
+Trust claim: not forecast evidence.
+
+Tier B: Horizons pre-cutoff forecast
+Starts at a declared cutoff from a pre-cutoff Horizons-derived state only.
+Purpose: propagation and force-model forecast testing.
+Trust claim: independent-style forecast.
+
+Tier C: Astrometry-only pre-cutoff forecast
+Starts at a declared cutoff from an angular least-squares fit to a pre-cutoff
+astrometry CSV. The cutoff Horizons state is used as the optimizer seed, not as
+a future refresh.
+Purpose: closest supported protocol to independent forecasting.
+Trust claim: strongest, but still not a replacement for professional orbit
+determination.
 ```
 
-This distinction matters. A reconstruction can look very close to Horizons because it is periodically reset to Horizons. A predictor is the stricter test.
+Examples:
+
+```bash
+python astro.py --dynamics --forecast-tier A --state-refresh-days 30
+python astro.py --dynamics --forecast-tier B --validation-start-date 2028-01-01
+python astro.py --dynamics --forecast-tier C --validation-start-date 2028-01-01 --astrometry-csv data/astrometry/apophis.csv
+```
+
+This distinction matters. A reconstruction can look very close to Horizons
+because it is periodically reset to Horizons. Tier B and Tier C are the stricter
+forecast tests, and reconstruction metrics are reported separately from
+forecast trust.
 
 ## Implementation Map
 

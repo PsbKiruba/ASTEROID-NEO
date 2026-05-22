@@ -689,6 +689,24 @@ def _jd_to_iso_date(jd: float) -> str:
     return f"{year:04d}-{month:02d}-{int(day):02d}"
 
 
+def _iso_date_to_jd(text: str) -> float:
+    """Convert a Gregorian date string to Julian Day at 00:00 UTC/TDB-scale proxy."""
+    value = _horizons_date(text).strip()
+    try:
+        date = dt.date.fromisoformat(value[:10])
+    except ValueError as exc:
+        raise SourceError(f"validation-start-date must be YYYY-MM-DD, got {text!r}") from exc
+    year = date.year
+    month = date.month
+    day = date.day
+    if month <= 2:
+        year -= 1
+        month += 12
+    a = year // 100
+    b = 2 - a + (a // 4)
+    return float(int(365.25 * (year + 4716)) + int(30.6001 * (month + 1)) + day + b - 1524.5)
+
+
 def _merge_horizons_vectors(base: HorizonsVectors, additions: list[HorizonsVectors]) -> HorizonsVectors:
     by_jd: dict[float, tuple[str, list[float]]] = {
         round(jd, 9): (cal, state)
@@ -3717,6 +3735,190 @@ def _parse_integrator_method(text: str) -> str:
     raise SourceError("integrator method must be 'DOP853' or 'RK4'")
 
 
+def _parse_forecast_tier(text: str) -> str:
+    tier = str(text or "auto").strip().upper()
+    aliases = {
+        "AUTO": "AUTO",
+        "A": "A",
+        "TIER_A": "A",
+        "RECONSTRUCTION": "A",
+        "B": "B",
+        "TIER_B": "B",
+        "HORIZONS": "B",
+        "HORIZONS_PRE_CUTOFF": "B",
+        "C": "C",
+        "TIER_C": "C",
+        "ASTROMETRY": "C",
+        "ASTROMETRY_PRE_CUTOFF": "C",
+    }
+    if tier not in aliases:
+        raise SourceError("forecast tier must be one of auto, A, B, or C")
+    return aliases[tier]
+
+
+def _slice_time_meta(meta: dict[str, Any], start_idx: int) -> dict[str, Any]:
+    import numpy as np
+
+    n = len(meta["jd"])
+    out: dict[str, Any] = {}
+    for key, value in meta.items():
+        if key == "pdf_arrays" and isinstance(value, dict):
+            nested: dict[str, Any] = {}
+            for subkey, subvalue in value.items():
+                arr = np.asarray(subvalue)
+                nested[subkey] = arr[start_idx:] if arr.ndim > 0 and arr.shape[0] == n else subvalue
+            out[key] = nested
+            continue
+        if isinstance(value, np.ndarray) and value.ndim > 0 and value.shape[0] == n:
+            out[key] = value[start_idx:]
+        elif isinstance(value, list) and len(value) == n:
+            out[key] = value[start_idx:]
+        else:
+            out[key] = value
+    return out
+
+
+def _los_unit_from_ra_dec(ra_deg: float, dec_deg: float) -> list[float]:
+    ra = math.radians(float(ra_deg))
+    dec = math.radians(float(dec_deg))
+    cdec = math.cos(dec)
+    return [cdec * math.cos(ra), cdec * math.sin(ra), math.sin(dec)]
+
+
+def _read_pre_cutoff_astrometry(path: Path, cutoff_jd: float, min_observations: int) -> dict[str, Any]:
+    import numpy as np
+
+    path = Path(path).expanduser()
+    if not path.exists():
+        raise SourceError(f"Tier C requires an astrometry CSV; not found: {path}")
+    jd: list[float] = []
+    los: list[list[float]] = []
+    observer: list[list[float]] = []
+    sigma_arcsec: list[float] = []
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = set(reader.fieldnames or [])
+        required = {"ra_deg", "dec_deg", "observer_x_au", "observer_y_au", "observer_z_au"}
+        missing = sorted(required.difference(fieldnames))
+        if "jd_tdb" not in fieldnames and "date_tdb" not in fieldnames:
+            missing.append("jd_tdb or date_tdb")
+        if missing:
+            raise SourceError(f"astrometry CSV is missing required column(s): {', '.join(missing)}")
+        for row in reader:
+            try:
+                obs_jd = float(row["jd_tdb"]) if row.get("jd_tdb") else _iso_date_to_jd(str(row["date_tdb"]))
+                if obs_jd > cutoff_jd:
+                    continue
+                jd.append(obs_jd)
+                los.append(_los_unit_from_ra_dec(float(row["ra_deg"]), float(row["dec_deg"])))
+                observer.append(
+                    [
+                        float(row["observer_x_au"]),
+                        float(row["observer_y_au"]),
+                        float(row["observer_z_au"]),
+                    ]
+                )
+                sigma_arcsec.append(float(row.get("sigma_arcsec") or 1.0))
+            except (TypeError, ValueError) as exc:
+                raise SourceError(f"bad astrometry row in {path}: {row}") from exc
+    if len(jd) < int(min_observations):
+        raise SourceError(
+            f"Tier C needs at least {int(min_observations)} pre-cutoff astrometry rows; got {len(jd)}"
+        )
+    order = np.argsort(np.asarray(jd, dtype=float))
+    return {
+        "path": str(path),
+        "jd": np.asarray(jd, dtype=float)[order],
+        "los": np.asarray(los, dtype=float)[order],
+        "observer": np.asarray(observer, dtype=float)[order],
+        "sigma_arcsec": np.asarray(sigma_arcsec, dtype=float)[order],
+    }
+
+
+def _fit_pre_cutoff_astrometric_state(
+    astrometry_csv: Path,
+    cutoff_jd: float,
+    initial_guess_au_d: Any,
+    min_observations: int,
+) -> tuple[Any, dict[str, Any]]:
+    import numpy as np
+
+    obs = _read_pre_cutoff_astrometry(astrometry_csv, cutoff_jd, min_observations)
+    guess = np.asarray(initial_guess_au_d, dtype=float)
+    obs_jd = np.asarray(obs["jd"], dtype=float)
+    los = np.asarray(obs["los"], dtype=float)
+    observer = np.asarray(obs["observer"], dtype=float)
+    sigma = np.maximum(np.asarray(obs["sigma_arcsec"], dtype=float) / 206264.80624709636, 1.0e-12)
+    dt_days = obs_jd - float(cutoff_jd)
+
+    def predict_unit(state: Any) -> Any:
+        state_arr = np.asarray(state, dtype=float)
+        pos = state_arr[:3] + dt_days[:, None] * state_arr[3:6]
+        rel = pos - observer
+        norms = np.linalg.norm(rel, axis=1)
+        return rel / np.maximum(norms[:, None], 1.0e-300)
+
+    def residuals(state: Any) -> Any:
+        pred = predict_unit(state)
+        return (np.cross(pred, los) / sigma[:, None]).ravel()
+
+    try:
+        from scipy.optimize import least_squares  # type: ignore
+    except Exception as exc:
+        raise SourceError("Tier C astrometric initial-state fitting requires scipy.optimize.least_squares") from exc
+
+    x_scale = np.array(
+        [
+            max(abs(float(guess[0])), 0.1),
+            max(abs(float(guess[1])), 0.1),
+            max(abs(float(guess[2])), 0.1),
+            max(abs(float(guess[3])), 1.0e-4),
+            max(abs(float(guess[4])), 1.0e-4),
+            max(abs(float(guess[5])), 1.0e-4),
+        ],
+        dtype=float,
+    )
+    result = least_squares(
+        residuals,
+        guess,
+        x_scale=x_scale,
+        loss="soft_l1",
+        f_scale=1.0,
+        max_nfev=500,
+    )
+    fit_state = np.asarray(result.x, dtype=float)
+    pred = predict_unit(fit_state)
+    dots = np.clip(np.einsum("ij,ij->i", pred, los), -1.0, 1.0)
+    angular_arcsec = np.degrees(np.arccos(dots)) * 3600.0
+    condition = float("nan")
+    try:
+        singular = np.linalg.svd(np.asarray(result.jac, dtype=float), compute_uv=False)
+        finite = singular[np.isfinite(singular) & (singular > 0.0)]
+        if len(finite) >= 2:
+            condition = float(np.max(finite) / np.min(finite))
+    except Exception:
+        condition = float("nan")
+    diagnostics = {
+        "astrometry_csv": str(obs["path"]),
+        "astrometry_source_kind": "external_astrometry_csv",
+        "astrometry_observation_count": int(len(obs_jd)),
+        "astrometry_first_jd_tdb": float(obs_jd[0]),
+        "astrometry_last_jd_tdb": float(obs_jd[-1]),
+        "astrometry_fit_model": "linearized_angular_least_squares_state_at_cutoff",
+        "astrometry_fit_initial_guess_source": "cutoff_horizons_state_optimizer_seed",
+        "astrometry_fit_success": bool(result.success),
+        "astrometry_fit_status": int(result.status),
+        "astrometry_fit_message": str(result.message),
+        "astrometry_fit_cost": float(result.cost),
+        "astrometry_fit_rms_arcsec": float(np.sqrt(np.mean(angular_arcsec * angular_arcsec))),
+        "astrometry_fit_max_arcsec": float(np.max(angular_arcsec)),
+        "astrometry_fit_condition_number": condition,
+    }
+    if not bool(result.success):
+        raise SourceError(f"Tier C astrometric initial-state fit failed: {result.message}")
+    return fit_state, diagnostics
+
+
 def _fetch_planetary_perturbers(
     bodies: list[str],
     date_min: str,
@@ -3993,12 +4195,16 @@ def _write_dynamics_tables(
     state = np.asarray(integrated_state, dtype=float)
     dist = np.asarray(integrated_distance_au, dtype=float)
     residual = np.asarray(residual_km, dtype=float)
+    validation_mask = np.asarray(meta.get("forecast_validation_mask", np.ones(len(jd), dtype=bool)), dtype=bool)
+    days_since_origin = np.asarray(meta.get("forecast_days_since_origin", jd - jd[0]), dtype=float)
     rows: list[dict[str, Any]] = []
     for i in range(len(jd)):
         rows.append(
             {
                 "jd_tdb": float(jd[i]),
                 "calendar_tdb": calendar[i],
+                "forecast_days_since_origin": float(days_since_origin[i]),
+                "forecast_validation_sample": bool(validation_mask[i]),
                 "horizons_geocentric_distance_au": float(meta["dist_au"][i]),
                 "integrated_geocentric_distance_au": float(dist[i]),
                 "integrated_minus_horizons_km": float(residual[i]),
@@ -4534,6 +4740,10 @@ def run_dynamical_propagation(
     integrator_atol: float = 1e-13,
     state_refresh_days: float = 0.0,
     post_encounter_reset_days: float = 0.0,
+    validation_start_date: str | None = None,
+    forecast_tier: str = "auto",
+    astrometry_csv: Path | None = None,
+    astrometry_min_observations: int = 6,
     include_relativity: bool = True,
     include_standard_nongrav: bool = True,
 ) -> DynamicalPropagationReport:
@@ -4606,7 +4816,20 @@ def run_dynamical_propagation(
         reference_state = np.asarray(bary_state, dtype=float)
     else:
         reference_state = np.column_stack([helio_state, helio_vel])
-    initial_state = np.asarray(reference_state[0], dtype=float)
+
+    source_arc_start_jd = float(jd[0])
+    source_arc_start_date = str(meta["calendar"][0])
+    validation_start_jd_requested = source_arc_start_jd
+    if validation_start_date:
+        validation_start_jd_requested = _iso_date_to_jd(validation_start_date)
+        if validation_start_jd_requested < float(jd[0]) or validation_start_jd_requested > float(jd[-1]):
+            raise SourceError(
+                "validation-start-date must fall inside the Horizons dynamics interval "
+                f"({meta['calendar'][0]} to {meta['calendar'][-1]})"
+            )
+    validation_mask_full = jd >= validation_start_jd_requested
+    if not np.any(validation_mask_full):
+        raise SourceError("validation-start-date left no samples for holdout validation")
 
     reset_jds: list[float] = []
     if post_encounter_reset_days and float(post_encounter_reset_days) > 0.0:
@@ -4614,13 +4837,85 @@ def run_dynamical_propagation(
         for idx in range(1, len(jd) - 1):
             if horizons_dist_au_for_reset[idx] <= horizons_dist_au_for_reset[idx - 1] and horizons_dist_au_for_reset[idx] <= horizons_dist_au_for_reset[idx + 1]:
                 reset_jds.append(float(jd[idx] + float(post_encounter_reset_days)))
+    object_state_refresh_requested = bool(float(state_refresh_days) > 0.0 or reset_jds)
+
+    requested_tier = _parse_forecast_tier(forecast_tier)
+    if requested_tier == "AUTO":
+        if object_state_refresh_requested:
+            effective_tier = "A"
+        elif astrometry_csv is not None:
+            effective_tier = "C"
+        elif validation_start_date:
+            effective_tier = "B"
+        else:
+            effective_tier = "LEGACY"
+    else:
+        effective_tier = requested_tier
+    if effective_tier == "A" and not object_state_refresh_requested:
+        raise SourceError("Tier A reconstruction requires --state-refresh-days or --post-encounter-reset-days")
+    if effective_tier in {"B", "C"} and object_state_refresh_requested:
+        raise SourceError("Tier B/C forecast modes forbid future asteroid state refreshes")
+    if effective_tier in {"B", "C"} and not validation_start_date:
+        raise SourceError("Tier B/C forecast modes require --validation-start-date as the forecast cutoff")
+    if effective_tier == "C" and astrometry_csv is None:
+        raise SourceError("Tier C requires --astrometry-csv with pre-cutoff angular observations")
+
+    forecast_start_idx = 0
+    if effective_tier in {"B", "C"}:
+        forecast_start_idx = int(np.flatnonzero(validation_mask_full)[0])
+        if forecast_start_idx <= 0:
+            raise SourceError("Tier B/C require a cutoff after at least one pre-cutoff Horizons sample")
+
+    initial_state_diagnostics: dict[str, Any] = {}
+    if effective_tier in {"B", "C"}:
+        cutoff_guess = np.asarray(reference_state[forecast_start_idx], dtype=float)
+        if effective_tier == "C":
+            initial_state, fit_diag = _fit_pre_cutoff_astrometric_state(
+                Path(str(astrometry_csv)),
+                float(jd[forecast_start_idx]),
+                cutoff_guess,
+                int(astrometry_min_observations),
+            )
+            initial_state_source = "pre_cutoff_astrometry_fit"
+            state_estimation_method = "angular_least_squares_from_pre_cutoff_astrometry_with_horizons_seed"
+            initial_state_diagnostics.update(fit_diag)
+        else:
+            initial_state = cutoff_guess
+            initial_state_source = "pre_cutoff_horizons_state"
+            state_estimation_method = "last_pre_cutoff_horizons_derived_state_at_cutoff"
+
+        jd = jd[forecast_start_idx:]
+        reference_state = reference_state[forecast_start_idx:]
+        earth_for_distance = np.asarray(earth_for_distance, dtype=float)[forecast_start_idx:]
+        helio_state = np.asarray(helio_state, dtype=float)[forecast_start_idx:]
+        helio_vel = np.asarray(helio_vel, dtype=float)[forecast_start_idx:]
+        earth_helio = np.asarray(earth_helio, dtype=float)[forecast_start_idx:]
+        meta = _slice_time_meta(meta, forecast_start_idx)
+        meta["dynamics_earth_au"] = earth_for_distance
+        for body in perturbers.values():
+            body["positions_au"] = np.asarray(body["positions_au"], dtype=float)[forecast_start_idx:]
+            body["velocities_au_d"] = np.asarray(body["velocities_au_d"], dtype=float)[forecast_start_idx:]
+        validation_start_jd = float(jd[0])
+        validation_mask = np.ones(len(jd), dtype=bool)
+        reference_state_for_integrator = np.repeat(np.asarray(initial_state, dtype=float).reshape(1, 6), len(jd), axis=0)
+    else:
+        initial_state = np.asarray(reference_state[0], dtype=float)
+        initial_state_source = "future_horizons_state_refresh" if effective_tier == "A" else "initial_horizons_state"
+        state_estimation_method = "osculating_state_refresh_reconstruction" if effective_tier == "A" else "single_initial_horizons_state"
+        reference_state_for_integrator = (
+            reference_state
+            if object_state_refresh_requested
+            else np.repeat(initial_state.reshape(1, 6), len(jd), axis=0)
+        )
+        validation_start_jd = validation_start_jd_requested
+        validation_mask = jd >= validation_start_jd
 
     integrated_state, dyn_diag = _integrate_cascade_dynamics(
         neo,
         hypothesis,
         jd,
         initial_state,
-        reference_state,
+        reference_state_for_integrator,
         perturbers,
         frame,
         weights,
@@ -4638,18 +4933,86 @@ def run_dynamical_propagation(
     dyn_diag["nbody_perturber_commands"] = {name: body["command"] for name, body in perturbers.items()}
     dyn_diag["nbody_perturber_sources"] = {name: body["source"] for name, body in perturbers.items()}
     dyn_diag["earth_distance_state_source"] = earth_source
-    dyn_diag["prediction_mode"] = "single_arc_predictor" if float(state_refresh_days) <= 0.0 and float(post_encounter_reset_days) <= 0.0 else "osculating_reconstruction"
+    dyn_diag["object_state_reference_rows_available_to_integrator"] = int(len(jd) if object_state_refresh_requested else 1)
     dyn_diag["perturber_refinement_enabled"] = bool(refine and refine_centers)
     dyn_diag["perturber_refinement_window_count"] = float(len(refine_centers))
     integrated_geo = integrated_state[:, :3] - earth_for_distance
     integrated_dist_au = np.linalg.norm(integrated_geo, axis=1)
     horizons_dist_au = np.asarray(meta["dist_au"], dtype=float)
     residual_km = (integrated_dist_au - horizons_dist_au) * AU_KM
-    mae_km = float(np.mean(np.abs(residual_km)))
-    rmse_km = float(np.sqrt(np.mean(residual_km * residual_km)))
-    true_min_idx = int(np.argmin(horizons_dist_au))
-    pred_min_idx = int(np.argmin(integrated_dist_au))
+    if not np.any(validation_mask):
+        raise SourceError("validation-start-date left no samples for holdout validation")
+    validation_indices = np.flatnonzero(validation_mask)
+    validation_residual_km = residual_km[validation_mask]
+    mae_km = float(np.mean(np.abs(validation_residual_km)))
+    rmse_km = float(np.sqrt(np.mean(validation_residual_km * validation_residual_km)))
+    true_min_idx = int(validation_indices[int(np.argmin(horizons_dist_au[validation_mask]))])
+    pred_min_idx = int(validation_indices[int(np.argmin(integrated_dist_au[validation_mask]))])
     nearest_error_km = float((integrated_dist_au[pred_min_idx] - horizons_dist_au[pred_min_idx]) * AU_KM)
+    refresh_count = float(dyn_diag.get("state_refresh_count", 0.0))
+    if effective_tier == "A":
+        prediction_mode = "tier_a_reconstruction"
+        forecast_protocol = "future_state_refresh_reconstruction"
+        future_object_state_use = "state_refresh_and_validation"
+        tier_purpose = "checks interpolation/integration consistency"
+        trust_claim = "not forecast evidence"
+    elif effective_tier == "B":
+        prediction_mode = "tier_b_horizons_pre_cutoff_forecast"
+        forecast_protocol = "pre_cutoff_horizons_state_forecast"
+        future_object_state_use = "validation_only"
+        tier_purpose = "tests propagation and force-model forecast ability"
+        trust_claim = "independent-style forecast"
+    elif effective_tier == "C":
+        prediction_mode = "tier_c_astrometry_pre_cutoff_forecast"
+        forecast_protocol = "pre_cutoff_astrometry_fit_forecast"
+        future_object_state_use = "validation_only"
+        tier_purpose = "tests astrometry-derived initial-state forecast ability"
+        trust_claim = "closest available protocol to independent forecasting"
+    elif refresh_count <= 0.0:
+        prediction_mode = "single_arc_predictor"
+        forecast_protocol = "full_arc_single_state_validation"
+        future_object_state_use = "validation_only"
+        tier_purpose = "legacy single-arc propagation"
+        trust_claim = "diagnostic only unless a cutoff is declared"
+    else:
+        prediction_mode = "osculating_reconstruction"
+        forecast_protocol = "osculating_state_reconstruction"
+        future_object_state_use = "state_refresh_and_validation"
+        tier_purpose = "legacy reconstruction"
+        trust_claim = "not forecast evidence"
+    pre_cutoff_arc_days = float(validation_start_jd - source_arc_start_jd)
+    dyn_diag.update(initial_state_diagnostics)
+    dyn_diag["forecast_tier"] = effective_tier
+    dyn_diag["forecast_tier_label"] = {
+        "A": "Tier A: Reconstruction",
+        "B": "Tier B: Horizons pre-cutoff forecast",
+        "C": "Tier C: Astrometry-only pre-cutoff forecast",
+    }.get(effective_tier, "Legacy single-arc diagnostic")
+    dyn_diag["tier_purpose"] = tier_purpose
+    dyn_diag["trust_claim"] = trust_claim
+    dyn_diag["initial_state_source"] = initial_state_source
+    dyn_diag["state_estimation_method"] = state_estimation_method
+    dyn_diag["source_arc_start_jd_tdb"] = source_arc_start_jd
+    dyn_diag["source_arc_start_date_tdb"] = source_arc_start_date
+    dyn_diag["forecast_cutoff_jd_tdb"] = float(validation_start_jd)
+    dyn_diag["pre_cutoff_arc_days"] = pre_cutoff_arc_days
+    dyn_diag["prediction_mode"] = prediction_mode
+    dyn_diag["forecast_protocol"] = forecast_protocol
+    dyn_diag["forecast_origin_jd_tdb"] = float(jd[0])
+    dyn_diag["forecast_origin_date_tdb"] = str(meta["calendar"][0])
+    dyn_diag["validation_start_jd_tdb"] = float(validation_start_jd)
+    dyn_diag["validation_start_date_tdb"] = str(meta["calendar"][int(validation_indices[0])])
+    dyn_diag["validation_sample_count"] = int(np.sum(validation_mask))
+    dyn_diag["validation_sample_fraction"] = float(np.mean(validation_mask))
+    dyn_diag["forecast_lead_time_days"] = pre_cutoff_arc_days
+    dyn_diag["forecast_span_days"] = float(float(jd[-1]) - float(jd[0]))
+    dyn_diag["source_arc_span_days"] = float(float(jd[-1]) - source_arc_start_jd)
+    dyn_diag["future_object_state_use"] = future_object_state_use
+    dyn_diag["cad_anchor_training_use"] = "none_validation_overlay_only"
+    dyn_diag["hypothesis_layer_role"] = "predeclared_perturbation_not_fitted_to_holdout"
+    dyn_diag["validation_residual_source"] = "integrated_minus_horizons_on_declared_validation_window"
+    meta["forecast_validation_mask"] = validation_mask
+    meta["forecast_days_since_origin"] = jd - float(jd[0])
 
     anchor_rows: list[dict[str, Any]] = []
     for i, ca in enumerate(neo.close_approaches, start=1):
@@ -4670,16 +5033,18 @@ def run_dynamical_propagation(
                 "horizons_interpolated_minus_cad_km": horizons_at_cad - cad_km,
                 "nearest_sample_date_tdb": meta["calendar"][idx],
                 "nearest_sample_offset_hours": float((jd[idx] - cad_jd) * 24.0),
+                "in_forecast_validation_window": bool(cad_jd >= validation_start_jd),
                 "v_rel_km_s": ca.v_rel_km_s,
                 "orbit_id": ca.orbit_id,
             }
         )
 
-    if anchor_rows:
-        cad_residuals = np.asarray([row["integrated_minus_cad_km"] for row in anchor_rows], dtype=float)
+    scored_anchor_rows = [row for row in anchor_rows if bool(row.get("in_forecast_validation_window", True))]
+    if scored_anchor_rows:
+        cad_residuals = np.asarray([row["integrated_minus_cad_km"] for row in scored_anchor_rows], dtype=float)
         dyn_diag["cad_anchor_integrated_rmse_km"] = float(np.sqrt(np.mean(cad_residuals * cad_residuals)))
         dyn_diag["cad_anchor_integrated_mae_km"] = float(np.mean(np.abs(cad_residuals)))
-        nearest_anchor = min(anchor_rows, key=lambda row: row["cad_distance_km"])
+        nearest_anchor = min(scored_anchor_rows, key=lambda row: row["cad_distance_km"])
         cad_error = float(nearest_anchor["integrated_minus_cad_km"])
         dyn_diag["nearest_cad_integrated_error_km"] = cad_error
     else:
@@ -4741,6 +5106,9 @@ def run_dynamical_propagation(
             "This branch removes supervised ML residual correction from the prediction path; CAD anchors are validation overlays only.",
             "Planetary perturbing-body positions are fetched from JPL Horizons at runtime; barycentric mode applies direct N-body accelerations, while heliocentric mode applies indirect third-body accelerations.",
             "Default dynamics mode is a single-arc predictor with no osculating refreshes; if refresh options are enabled, Horizons state vectors are used at declared segment/reset boundaries for controlled reconstruction, not operational forecasting.",
+            "Tier A reconstruction uses future Horizons state refreshes and must not be reported as forecast evidence.",
+            "Tier B starts at a declared cutoff using only the pre-cutoff Horizons-derived object state; future Horizons object vectors are validation labels, not propagation inputs.",
+            "Tier C starts at a declared cutoff using a pre-cutoff astrometry CSV angular least-squares state fit; the Horizons cutoff state is used as the optimizer seed, so this is a stronger independent-style test but still not a replacement for professional orbit determination.",
             "The cascade acceleration magnitude is source-backed by SBDB non-gravitational A1/A2 terms unless explicitly supplied by the user.",
             "The GI_N/OI_N cascade and phasing terms remain hypothesis-driven perturbations and are not an accepted replacement for JPL force modeling or orbit determination.",
             "The integrator starts from a Horizons state vector, so it is a challenger dynamics experiment rather than an independent astrometric orbit solution.",
@@ -6923,9 +7291,15 @@ def print_report(report: AnalysisReport) -> None:
         print(f"  Force model:            {dyn.force_model}")
         print(f"  Integrator:             {dyn.integrator}")
         print(f"  Prediction mode:        {dyn.numerical_diagnostics.get('prediction_mode', 'unknown')}")
+        print(f"  Forecast tier:          {dyn.numerical_diagnostics.get('forecast_tier_label', 'unknown')}")
+        print(f"  Trust claim:            {dyn.numerical_diagnostics.get('trust_claim', 'unknown')}")
         print(f"  Samples:                {dyn.n_samples}  (step={dyn.horizons_step})")
         print(f"  Horizons validation:    MAE={dyn.validation_mae_km:,.0f} km, RMSE={dyn.validation_rmse_km:,.0f} km")
         if dyn.numerical_diagnostics:
+            print("  Forecast protocol:      "
+                  f"{dyn.numerical_diagnostics.get('forecast_protocol', 'unknown')}; "
+                  f"validation from {dyn.numerical_diagnostics.get('validation_start_date_tdb', 'arc start')} "
+                  f"({dyn.numerical_diagnostics.get('validation_sample_count', dyn.n_samples)} samples)")
             print("  Cascade controls:       "
                   f"weights=({dyn.numerical_diagnostics.get('cascade_vector_weight_velocity', float('nan')):.3g}, "
                   f"{dyn.numerical_diagnostics.get('cascade_vector_weight_radial', float('nan')):.3g}, "
@@ -7045,6 +7419,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--integrator-atol", type=float, default=1e-13, help="Absolute tolerance for adaptive DOP853 integration in AU/AU-day units.")
     parser.add_argument("--state-refresh-days", type=float, default=0.0, help="Maximum days between Horizons osculating-state refreshes; 0 keeps a single-arc predictor.")
     parser.add_argument("--post-encounter-reset-days", type=float, default=0.0, help="Days after each Horizons range minimum to refresh the osculating state; 0 disables encounter resets for predictor mode.")
+    parser.add_argument("--validation-start-date", default=None, help="First date scored as forecast validation; earlier samples define forecast lead-in only.")
+    parser.add_argument("--forecast-tier", default="auto", choices=["auto", "A", "B", "C"], help="Forecast protocol tier: A=reconstruction, B=pre-cutoff Horizons forecast, C=pre-cutoff astrometry fit forecast.")
+    parser.add_argument("--astrometry-csv", type=Path, default=None, help="Tier C CSV with pre-cutoff jd_tdb/date_tdb, ra_deg, dec_deg, and observer XYZ columns in the selected dynamics frame.")
+    parser.add_argument("--astrometry-min-observations", type=int, default=6, help="Minimum pre-cutoff angular observations required for Tier C fitting.")
     parser.add_argument("--no-solar-relativity", action="store_true", help="Disable solar 1PN relativistic acceleration in the dynamics branch.")
     parser.add_argument("--no-standard-nongrav", action="store_true", help="Disable standard SBDB A1/A2 radial-transverse non-gravitational acceleration.")
     parser.add_argument("--phase-warp-gain", type=float, default=1.0, help="Multiplier for Neo/gravity phasing: RK4 applies a bounded position warp; DOP853 applies continuous acceleration modulation.")
@@ -7090,6 +7468,10 @@ def main(argv: list[str] | None = None) -> int:
                 integrator_atol=args.integrator_atol,
                 state_refresh_days=args.state_refresh_days,
                 post_encounter_reset_days=args.post_encounter_reset_days,
+                validation_start_date=args.validation_start_date,
+                forecast_tier=args.forecast_tier,
+                astrometry_csv=args.astrometry_csv,
+                astrometry_min_observations=args.astrometry_min_observations,
                 include_relativity=not args.no_solar_relativity,
                 include_standard_nongrav=not args.no_standard_nongrav,
             )

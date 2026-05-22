@@ -134,3 +134,180 @@ def test_benchmark_thresholds_fail_hard_limit(tmp_path: Path) -> None:
     assert result.returncode == 2
     report = json.loads((tmp_path / "threshold_report.json").read_text(encoding="utf-8"))
     assert report["passed"] is False
+
+
+def test_benchmark_independent_holdout_gates_accept_fixture(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
+    bundle = tmp_path / "independent_bundle"
+    bundle.mkdir()
+    report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
+    diagnostics = report["dynamics"]["numerical_diagnostics"]
+    diagnostics.update(
+        {
+            "prediction_mode": "independent_holdout_forecast",
+            "forecast_protocol": "future_holdout_single_arc",
+            "state_refresh_count": 0,
+            "validation_sample_count": 4,
+            "forecast_lead_time_days": 10.0,
+            "future_object_state_use": "validation_only",
+        }
+    )
+    (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text(
+        '{"independent_holdout_min_validation_samples": 4, "independent_holdout_min_lead_days": 10.0}',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--evaluate",
+            "--bundle",
+            str(bundle),
+            "--output-root",
+            str(tmp_path / "eval"),
+            "--thresholds",
+            str(thresholds),
+            "--allow-partial",
+        ],
+        check=True,
+    )
+    threshold_report = json.loads((tmp_path / "eval" / "threshold_report.json").read_text(encoding="utf-8"))
+    assert threshold_report["passed"] is True
+
+
+def test_benchmark_independent_holdout_gates_reject_future_refresh(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
+    bundle = tmp_path / "leaky_bundle"
+    bundle.mkdir()
+    report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
+    diagnostics = report["dynamics"]["numerical_diagnostics"]
+    diagnostics.update(
+        {
+            "prediction_mode": "independent_holdout_forecast",
+            "forecast_protocol": "future_holdout_single_arc",
+            "state_refresh_count": 1,
+            "validation_sample_count": 4,
+            "forecast_lead_time_days": 10.0,
+            "future_object_state_use": "state_refresh_and_validation",
+        }
+    )
+    (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text(
+        '{"independent_holdout_min_validation_samples": 4, "independent_holdout_min_lead_days": 10.0}',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--evaluate",
+            "--bundle",
+            str(bundle),
+            "--output-root",
+            str(tmp_path / "eval"),
+            "--thresholds",
+            str(thresholds),
+            "--allow-partial",
+        ],
+        check=False,
+    )
+    assert result.returncode == 2
+    threshold_report = json.loads((tmp_path / "eval" / "threshold_report.json").read_text(encoding="utf-8"))
+    failed = [check["check"] for check in threshold_report["checks"] if check["passed"] is False]
+    assert "independent_no_future_refresh" in failed
+    assert "independent_future_state_use" in failed
+
+
+def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text(
+        json.dumps(
+            {
+                "independent_holdout_min_validation_samples": 4,
+                "independent_holdout_min_lead_days": 10.0,
+                "tier_c_min_astrometry_observations": 6,
+                "tier_c_astrometry_fit_rms_arcsec_max": 2.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundles: list[Path] = []
+    for name, diagnostics_patch in {
+        "tier_b": {
+            "prediction_mode": "tier_b_horizons_pre_cutoff_forecast",
+            "forecast_tier": "B",
+            "forecast_protocol": "pre_cutoff_horizons_state_forecast",
+            "initial_state_source": "pre_cutoff_horizons_state",
+            "state_refresh_count": 0,
+            "validation_sample_count": 4,
+            "forecast_lead_time_days": 10.0,
+            "future_object_state_use": "validation_only",
+        },
+        "tier_c": {
+            "prediction_mode": "tier_c_astrometry_pre_cutoff_forecast",
+            "forecast_tier": "C",
+            "forecast_protocol": "pre_cutoff_astrometry_fit_forecast",
+            "initial_state_source": "pre_cutoff_astrometry_fit",
+            "state_refresh_count": 0,
+            "validation_sample_count": 4,
+            "forecast_lead_time_days": 10.0,
+            "future_object_state_use": "validation_only",
+            "astrometry_observation_count": 8,
+            "astrometry_fit_rms_arcsec": 0.5,
+        },
+    }.items():
+        bundle = tmp_path / name
+        bundle.mkdir()
+        report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
+        report["dynamics"]["numerical_diagnostics"].update(diagnostics_patch)
+        (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        bundles.append(bundle)
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--evaluate",
+            "--output-root",
+            str(tmp_path / "eval"),
+            "--thresholds",
+            str(thresholds),
+            "--allow-partial",
+            *sum((["--bundle", str(bundle)] for bundle in bundles), []),
+        ],
+        check=True,
+    )
+    threshold_report = json.loads((tmp_path / "eval" / "threshold_report.json").read_text(encoding="utf-8"))
+    assert threshold_report["passed"] is True
+    checks = {check["check"] for check in threshold_report["checks"]}
+    assert "tier_b_initial_state_source" in checks
+    assert "tier_c_astrometry_fit_rms_arcsec" in checks
+
+
+def test_benchmark_manifest_adds_tier_c_when_astrometry_exists(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
+    astrometry_root = tmp_path / "astrometry"
+    astrometry_root.mkdir()
+    (astrometry_root / "apophis.csv").write_text("placeholder\n", encoding="utf-8")
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--dry-run",
+            "--output-root",
+            str(tmp_path / "bench"),
+            "--astrometry-root",
+            str(astrometry_root),
+            "--include-tier-c",
+        ],
+        check=True,
+    )
+    manifest = json.loads((tmp_path / "bench" / "benchmark_manifest.json").read_text(encoding="utf-8"))
+    tier_c_rows = [row for row in manifest if row["forecast_tier"] == "C"]
+    assert len(tier_c_rows) == 1
+    assert tier_c_rows[0]["target_label"] == "apophis"
+    assert tier_c_rows[0]["astrometry_csv"].endswith("apophis.csv")

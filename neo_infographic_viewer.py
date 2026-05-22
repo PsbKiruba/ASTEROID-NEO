@@ -1033,13 +1033,24 @@ class DetailPanel(QWidget):
         nd = dyn.get("numerical_diagnostics", {})
         cadence = str(dyn.get("horizons_step", "n/a"))
         prediction_mode = str(nd.get("prediction_mode", "n/a"))
+        forecast_tier = str(nd.get("forecast_tier_label", nd.get("forecast_tier", "n/a")))
+        trust_claim = str(nd.get("trust_claim", "n/a")).replace("_", " ")
+        initial_source = str(nd.get("initial_state_source", "n/a")).replace("_", " ")
         refresh_count = int(float(nd.get("state_refresh_count", 0.0))) if nd.get("state_refresh_count") is not None else 0
         refresh_days = float(nd.get("state_refresh_segment_days", 0.0) or 0.0)
         refresh_text = "none" if refresh_count <= 0 else f"{refresh_count} / {refresh_days:g} d"
+        protocol = str(nd.get("forecast_protocol", "n/a")).replace("_", " ")
+        future_use = str(nd.get("future_object_state_use", "n/a")).replace("_", " ")
+        holdout_samples = int(float(nd.get("validation_sample_count", dyn.get("n_samples", len(data.jd))) or 0))
         cad_anchor_rmse = nd.get("cad_anchor_integrated_rmse_km", dyn.get("validation_rmse_km", float("nan")))
         self.trust_cards: dict[str, StatCard] = {
+            "tier": StatCard("Forecast Tier", forecast_tier, "#ffe8a3"),
             "mode": StatCard("Prediction Mode", prediction_mode.replace("_", " "), "#ffd166"),
+            "trust": StatCard("Trust Claim", trust_claim, "#cdeac0"),
+            "init": StatCard("Initial State", initial_source, "#bde0fe"),
+            "protocol": StatCard("Forecast Protocol", protocol, "#f7d6e0"),
             "refresh": StatCard("State Refresh", refresh_text, "#ffb703"),
+            "future_use": StatCard("Future States", future_use, "#a3cef1"),
             "val_rmse": StatCard("Validation RMSE", _fmt_km(float(dyn.get("validation_rmse_km", float("nan")))), "#a8dadc"),
             "cad_error": StatCard("Nearest CAD Error", _fmt_km(float(dyn.get("cad_validation_error_km", float("nan")))), "#7df9ff"),
             "cad_rmse": StatCard("CAD Anchor RMSE", _fmt_km(float(cad_anchor_rmse)), "#b8f2e6"),
@@ -1048,6 +1059,7 @@ class DetailPanel(QWidget):
             "local_gate": StatCard("Local ML Gate", _fmt_gate(nd.get("local_gate_accepted")), "#e9c46a"),
             "tf_gate": StatCard("CAD Recon Gate", _fmt_gate(nd.get("tensorflow_continuous_anchor_gate_accepted")), "#d8a2ff"),
             "samples": StatCard("Samples", f"{int(dyn.get('n_samples', len(data.jd))):,}", "#96f7a6"),
+            "holdout": StatCard("Holdout Samples", f"{holdout_samples:,}", "#d0f4de"),
         }
         self.cards: dict[str, StatCard] = {
             "date": StatCard("Current Epoch", "n/a", "#71d3ff"),
