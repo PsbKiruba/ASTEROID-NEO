@@ -265,6 +265,31 @@ def validate_report_dict(report: dict[str, Any]) -> None:
             raise SchemaValidationError("report.dynamics.n_samples must be greater than one")
         if not isinstance(dynamics.get("tables"), list):
             raise SchemaValidationError("report.dynamics.tables must be a list")
+        diagnostics = dynamics.get("numerical_diagnostics", {})
+        if not isinstance(diagnostics, dict):
+            raise SchemaValidationError("report.dynamics.numerical_diagnostics must be an object")
+        tier = str(diagnostics.get("forecast_tier", ""))
+        if tier in {"A", "B", "C"}:
+            required_diag = {
+                "forecast_protocol",
+                "future_object_state_use",
+                "initial_state_source",
+                "trust_claim",
+            }
+            missing_diag = sorted(required_diag.difference(diagnostics))
+            if missing_diag:
+                raise SchemaValidationError(
+                    f"tiered dynamics report is missing diagnostics: {', '.join(missing_diag)}"
+                )
+        if tier in {"B", "C"}:
+            if diagnostics.get("future_object_state_use") != "validation_only":
+                raise SchemaValidationError("Tier B/C reports must mark future asteroid states as validation_only")
+            if int(diagnostics.get("object_state_reference_rows_available_to_integrator", 0)) != 1:
+                raise SchemaValidationError("Tier B/C reports must expose exactly one asteroid state row to the integrator")
+            if not bool(diagnostics.get("forecast_origin_leq_cutoff")):
+                raise SchemaValidationError("Tier B/C forecast origin must not be after the declared cutoff")
+        if tier == "A" and diagnostics.get("trust_claim") != "not forecast evidence":
+            raise SchemaValidationError("Tier A reports must be marked as not forecast evidence")
 
 
 def validate_report_file(path: Path) -> None:
@@ -3778,6 +3803,16 @@ def _slice_time_meta(meta: dict[str, Any], start_idx: int) -> dict[str, Any]:
     return out
 
 
+def _forecast_origin_index(jd_grid: Any, cutoff_jd: float) -> int:
+    import numpy as np
+
+    jd = np.asarray(jd_grid, dtype=float)
+    candidates = np.flatnonzero(jd <= float(cutoff_jd) + 1.0e-9)
+    if len(candidates) == 0:
+        raise SourceError("forecast cutoff must have at least one object-state sample at or before it")
+    return int(candidates[-1])
+
+
 def _los_unit_from_ra_dec(ra_deg: float, dec_deg: float) -> list[float]:
     ra = math.radians(float(ra_deg))
     dec = math.radians(float(dec_deg))
@@ -4862,17 +4897,18 @@ def run_dynamical_propagation(
 
     forecast_start_idx = 0
     if effective_tier in {"B", "C"}:
-        forecast_start_idx = int(np.flatnonzero(validation_mask_full)[0])
+        forecast_start_idx = _forecast_origin_index(jd, validation_start_jd_requested)
         if forecast_start_idx <= 0:
             raise SourceError("Tier B/C require a cutoff after at least one pre-cutoff Horizons sample")
 
     initial_state_diagnostics: dict[str, Any] = {}
     if effective_tier in {"B", "C"}:
+        forecast_origin_jd = float(jd[forecast_start_idx])
         cutoff_guess = np.asarray(reference_state[forecast_start_idx], dtype=float)
         if effective_tier == "C":
             initial_state, fit_diag = _fit_pre_cutoff_astrometric_state(
                 Path(str(astrometry_csv)),
-                float(jd[forecast_start_idx]),
+                forecast_origin_jd,
                 cutoff_guess,
                 int(astrometry_min_observations),
             )
@@ -4895,8 +4931,8 @@ def run_dynamical_propagation(
         for body in perturbers.values():
             body["positions_au"] = np.asarray(body["positions_au"], dtype=float)[forecast_start_idx:]
             body["velocities_au_d"] = np.asarray(body["velocities_au_d"], dtype=float)[forecast_start_idx:]
-        validation_start_jd = float(jd[0])
-        validation_mask = np.ones(len(jd), dtype=bool)
+        validation_start_jd = validation_start_jd_requested
+        validation_mask = jd >= validation_start_jd
         reference_state_for_integrator = np.repeat(np.asarray(initial_state, dtype=float).reshape(1, 6), len(jd), axis=0)
     else:
         initial_state = np.asarray(reference_state[0], dtype=float)
@@ -4995,6 +5031,10 @@ def run_dynamical_propagation(
     dyn_diag["source_arc_start_jd_tdb"] = source_arc_start_jd
     dyn_diag["source_arc_start_date_tdb"] = source_arc_start_date
     dyn_diag["forecast_cutoff_jd_tdb"] = float(validation_start_jd)
+    dyn_diag["initial_state_epoch_jd_tdb"] = float(jd[0])
+    dyn_diag["initial_state_epoch_date_tdb"] = str(meta["calendar"][0])
+    dyn_diag["forecast_origin_leq_cutoff"] = bool(float(jd[0]) <= float(validation_start_jd) + 1.0e-9)
+    dyn_diag["forecast_origin_to_cutoff_days"] = float(validation_start_jd - float(jd[0]))
     dyn_diag["pre_cutoff_arc_days"] = pre_cutoff_arc_days
     dyn_diag["prediction_mode"] = prediction_mode
     dyn_diag["forecast_protocol"] = forecast_protocol

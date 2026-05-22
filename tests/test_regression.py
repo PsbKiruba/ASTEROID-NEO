@@ -72,6 +72,32 @@ def test_output_schema_validation_rejects_missing_required_column(tmp_path: Path
         neo.validate_csv_table(table)
 
 
+def test_output_schema_validation_rejects_tier_b_origin_leak() -> None:
+    report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
+    report["dynamics"]["numerical_diagnostics"].update(
+        {
+            "forecast_tier": "B",
+            "forecast_protocol": "pre_cutoff_horizons_state_forecast",
+            "future_object_state_use": "validation_only",
+            "initial_state_source": "pre_cutoff_horizons_state",
+            "trust_claim": "independent-style forecast",
+            "object_state_reference_rows_available_to_integrator": 1,
+            "forecast_origin_leq_cutoff": False,
+        }
+    )
+    with pytest.raises(neo.SchemaValidationError):
+        neo.validate_report_dict(report)
+
+
+def test_forecast_origin_index_uses_last_pre_cutoff_sample() -> None:
+    jd = [10.0, 11.0, 12.0, 13.0]
+    assert neo._forecast_origin_index(jd, 12.0) == 2
+    assert neo._forecast_origin_index(jd, 12.4) == 2
+    assert neo._forecast_origin_index(jd, 13.0) == 3
+    with pytest.raises(neo.SourceError):
+        neo._forecast_origin_index(jd, 9.9)
+
+
 def test_sensitivity_summary_writes_existing_bundle_report(tmp_path: Path) -> None:
     script = Path(__file__).parents[1] / "tools" / "sensitivity_sweep.py"
     subprocess.run(
@@ -150,6 +176,8 @@ def test_benchmark_independent_holdout_gates_accept_fixture(tmp_path: Path) -> N
             "validation_sample_count": 4,
             "forecast_lead_time_days": 10.0,
             "future_object_state_use": "validation_only",
+            "object_state_reference_rows_available_to_integrator": 1,
+            "forecast_origin_leq_cutoff": True,
         }
     )
     (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -191,6 +219,8 @@ def test_benchmark_independent_holdout_gates_reject_future_refresh(tmp_path: Pat
             "validation_sample_count": 4,
             "forecast_lead_time_days": 10.0,
             "future_object_state_use": "state_refresh_and_validation",
+            "object_state_reference_rows_available_to_integrator": 4,
+            "forecast_origin_leq_cutoff": False,
         }
     )
     (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -246,6 +276,8 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "validation_sample_count": 4,
             "forecast_lead_time_days": 10.0,
             "future_object_state_use": "validation_only",
+            "object_state_reference_rows_available_to_integrator": 1,
+            "forecast_origin_leq_cutoff": True,
         },
         "tier_c": {
             "prediction_mode": "tier_c_astrometry_pre_cutoff_forecast",
@@ -256,6 +288,8 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "validation_sample_count": 4,
             "forecast_lead_time_days": 10.0,
             "future_object_state_use": "validation_only",
+            "object_state_reference_rows_available_to_integrator": 1,
+            "forecast_origin_leq_cutoff": True,
             "astrometry_observation_count": 8,
             "astrometry_fit_rms_arcsec": 0.5,
         },
@@ -286,6 +320,52 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
     checks = {check["check"] for check in threshold_report["checks"]}
     assert "tier_b_initial_state_source" in checks
     assert "tier_c_astrometry_fit_rms_arcsec" in checks
+
+
+def test_benchmark_tier_b_rejects_future_origin_leak(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
+    bundle = tmp_path / "tier_b_leak"
+    bundle.mkdir()
+    report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
+    report["dynamics"]["numerical_diagnostics"].update(
+        {
+            "prediction_mode": "tier_b_horizons_pre_cutoff_forecast",
+            "forecast_tier": "B",
+            "forecast_protocol": "pre_cutoff_horizons_state_forecast",
+            "initial_state_source": "pre_cutoff_horizons_state",
+            "state_refresh_count": 0,
+            "validation_sample_count": 4,
+            "forecast_lead_time_days": 10.0,
+            "future_object_state_use": "validation_only",
+            "object_state_reference_rows_available_to_integrator": 1,
+            "forecast_origin_leq_cutoff": False,
+        }
+    )
+    (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text(
+        '{"independent_holdout_min_validation_samples": 4, "independent_holdout_min_lead_days": 10.0}',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--evaluate",
+            "--bundle",
+            str(bundle),
+            "--output-root",
+            str(tmp_path / "eval"),
+            "--thresholds",
+            str(thresholds),
+            "--allow-partial",
+        ],
+        check=False,
+    )
+    assert result.returncode == 2
+    threshold_report = json.loads((tmp_path / "eval" / "threshold_report.json").read_text(encoding="utf-8"))
+    failed = [check["check"] for check in threshold_report["checks"] if check["passed"] is False]
+    assert "tier_b_origin_not_after_cutoff" in failed
 
 
 def test_benchmark_manifest_adds_tier_c_when_astrometry_exists(tmp_path: Path) -> None:

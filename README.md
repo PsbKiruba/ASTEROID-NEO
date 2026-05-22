@@ -449,6 +449,12 @@ because it is periodically reset to Horizons. Tier B and Tier C are the stricter
 forecast tests, and reconstruction metrics are reported separately from
 forecast trust.
 
+For Tier B and Tier C, the runner now selects the last object-state sample at or
+before the declared cutoff as the propagation origin. Benchmark gates reject any
+run whose origin falls after the cutoff or whose integrator can see more than
+one asteroid state row. Future asteroid vectors may appear only as validation
+labels.
+
 ## Implementation Map
 
 ### Data Containers
