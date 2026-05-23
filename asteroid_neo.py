@@ -40,11 +40,12 @@ except Exception:
     # CODATA/IAU constants. Only used if scipy.constants is unavailable.
     AU_M = 149_597_870_700.0
     G_SI = 6.67430e-11
-    C_M_S = 299_792_458.0
+C_M_S = 299_792_458.0
 
 
 AU_KM = AU_M / 1000.0
 SECONDS_PER_DAY = 86_400.0
+J2000_OBLIQUITY_RAD = math.radians(23.439291111)
 
 SBDB_API = "https://ssd-api.jpl.nasa.gov/sbdb.api"
 CAD_API = "https://ssd-api.jpl.nasa.gov/cad.api"
@@ -3817,7 +3818,15 @@ def _los_unit_from_ra_dec(ra_deg: float, dec_deg: float) -> list[float]:
     ra = math.radians(float(ra_deg))
     dec = math.radians(float(dec_deg))
     cdec = math.cos(dec)
-    return [cdec * math.cos(ra), cdec * math.sin(ra), math.sin(dec)]
+    equatorial = [cdec * math.cos(ra), cdec * math.sin(ra), math.sin(dec)]
+    return _equatorial_to_ecliptic(equatorial)
+
+
+def _equatorial_to_ecliptic(vector: Iterable[float]) -> list[float]:
+    x, y, z = [float(value) for value in vector]
+    ce = math.cos(J2000_OBLIQUITY_RAD)
+    se = math.sin(J2000_OBLIQUITY_RAD)
+    return [x, ce * y + se * z, -se * y + ce * z]
 
 
 def _read_pre_cutoff_astrometry(path: Path, cutoff_jd: float, min_observations: int) -> dict[str, Any]:
@@ -3883,19 +3892,33 @@ def _fit_pre_cutoff_astrometric_state(
     obs_jd = np.asarray(obs["jd"], dtype=float)
     los = np.asarray(obs["los"], dtype=float)
     observer = np.asarray(obs["observer"], dtype=float)
-    sigma = np.maximum(np.asarray(obs["sigma_arcsec"], dtype=float) / 206264.80624709636, 1.0e-12)
+    sigma_arcsec = np.maximum(np.asarray(obs["sigma_arcsec"], dtype=float), 0.05)
+    sigma = sigma_arcsec / 206264.80624709636
     dt_days = obs_jd - float(cutoff_jd)
 
-    def predict_unit(state: Any) -> Any:
+    def predict_unit(state: Any, mask: Any | None = None) -> Any:
         state_arr = np.asarray(state, dtype=float)
-        pos = state_arr[:3] + dt_days[:, None] * state_arr[3:6]
-        rel = pos - observer
+        use_dt = dt_days if mask is None else dt_days[mask]
+        use_observer = observer if mask is None else observer[mask]
+        pos = state_arr[:3] + use_dt[:, None] * state_arr[3:6]
+        rel = pos - use_observer
         norms = np.linalg.norm(rel, axis=1)
         return rel / np.maximum(norms[:, None], 1.0e-300)
 
-    def residuals(state: Any) -> Any:
+    def angular_residual_arcsec(state: Any) -> Any:
         pred = predict_unit(state)
-        return (np.cross(pred, los) / sigma[:, None]).ravel()
+        dots = np.clip(np.einsum("ij,ij->i", pred, los), -1.0, 1.0)
+        return np.degrees(np.arccos(dots)) * 3600.0
+
+    def residuals_for(mask: Any) -> Any:
+        use_los = los[mask]
+        use_sigma = sigma[mask]
+
+        def residuals(state: Any) -> Any:
+            pred = predict_unit(state, mask)
+            return (np.cross(pred, use_los) / use_sigma[:, None]).ravel()
+
+        return residuals
 
     try:
         from scipy.optimize import least_squares  # type: ignore
@@ -3913,43 +3936,64 @@ def _fit_pre_cutoff_astrometric_state(
         ],
         dtype=float,
     )
-    result = least_squares(
-        residuals,
-        guess,
-        x_scale=x_scale,
-        loss="soft_l1",
-        f_scale=1.0,
-        max_nfev=500,
-    )
+    fit_mask = np.ones(len(obs_jd), dtype=bool)
+    result = least_squares(residuals_for(fit_mask), guess, x_scale=x_scale, loss="soft_l1", f_scale=1.0, max_nfev=2000)
+    initial_angular_arcsec = angular_residual_arcsec(result.x)
+    median_abs = float(np.median(np.abs(initial_angular_arcsec)))
+    mad = float(np.median(np.abs(np.abs(initial_angular_arcsec) - median_abs)))
+    robust_scale = max(1.4826 * mad, float(np.median(sigma_arcsec)), 0.2)
+    rejection_limit = max(5.0 * robust_scale, 2.0)
+    candidate_mask = np.abs(initial_angular_arcsec) <= rejection_limit
+    if int(np.count_nonzero(candidate_mask)) >= int(min_observations) and int(np.count_nonzero(~candidate_mask)) > 0:
+        fit_mask = candidate_mask
+        result = least_squares(residuals_for(fit_mask), result.x, x_scale=x_scale, loss="soft_l1", f_scale=1.0, max_nfev=2000)
     fit_state = np.asarray(result.x, dtype=float)
-    pred = predict_unit(fit_state)
-    dots = np.clip(np.einsum("ij,ij->i", pred, los), -1.0, 1.0)
-    angular_arcsec = np.degrees(np.arccos(dots)) * 3600.0
+    angular_arcsec = angular_residual_arcsec(fit_state)
+    retained_arcsec = angular_arcsec[fit_mask]
     condition = float("nan")
+    covariance_diag = [float("nan")] * 6
     try:
         singular = np.linalg.svd(np.asarray(result.jac, dtype=float), compute_uv=False)
         finite = singular[np.isfinite(singular) & (singular > 0.0)]
         if len(finite) >= 2:
             condition = float(np.max(finite) / np.min(finite))
+        jac = np.asarray(result.jac, dtype=float)
+        dof = max(int(jac.shape[0] - jac.shape[1]), 1)
+        residual_var = float(2.0 * result.cost / dof)
+        covariance = np.linalg.pinv(jac.T @ jac) * residual_var
+        covariance_diag = [float(value) for value in np.diag(covariance)]
     except Exception:
         condition = float("nan")
     diagnostics = {
         "astrometry_csv": str(obs["path"]),
         "astrometry_source_kind": "external_astrometry_csv",
         "astrometry_observation_count": int(len(obs_jd)),
+        "astrometry_fit_retained_count": int(np.count_nonzero(fit_mask)),
+        "astrometry_fit_rejected_count": int(np.count_nonzero(~fit_mask)),
+        "astrometry_arc_days": float(obs_jd[-1] - obs_jd[0]),
         "astrometry_first_jd_tdb": float(obs_jd[0]),
         "astrometry_last_jd_tdb": float(obs_jd[-1]),
-        "astrometry_fit_model": "linearized_angular_least_squares_state_at_cutoff",
+        "astrometry_fit_model": "robust_linearized_angular_least_squares_state_at_cutoff",
         "astrometry_fit_initial_guess_source": "cutoff_horizons_state_optimizer_seed",
+        "astrometry_outlier_rejection_limit_arcsec": float(rejection_limit),
         "astrometry_fit_success": bool(result.success),
         "astrometry_fit_status": int(result.status),
         "astrometry_fit_message": str(result.message),
         "astrometry_fit_cost": float(result.cost),
-        "astrometry_fit_rms_arcsec": float(np.sqrt(np.mean(angular_arcsec * angular_arcsec))),
-        "astrometry_fit_max_arcsec": float(np.max(angular_arcsec)),
+        "astrometry_fit_rms_arcsec": float(np.sqrt(np.mean(retained_arcsec * retained_arcsec))),
+        "astrometry_fit_all_obs_rms_arcsec": float(np.sqrt(np.mean(angular_arcsec * angular_arcsec))),
+        "astrometry_fit_max_arcsec": float(np.max(np.abs(retained_arcsec))),
+        "astrometry_fit_all_obs_max_arcsec": float(np.max(np.abs(angular_arcsec))),
         "astrometry_fit_condition_number": condition,
+        "astrometry_state_covariance_diag": covariance_diag,
     }
-    if not bool(result.success):
+    acceptable_nonconverged = (
+        int(result.status) == 0
+        and math.isfinite(float(diagnostics["astrometry_fit_rms_arcsec"]))
+        and float(diagnostics["astrometry_fit_rms_arcsec"]) <= max(float(rejection_limit), 5.0)
+    )
+    diagnostics["astrometry_fit_accepted_despite_status"] = bool(acceptable_nonconverged)
+    if not bool(result.success) and not acceptable_nonconverged:
         raise SourceError(f"Tier C astrometric initial-state fit failed: {result.message}")
     return fit_state, diagnostics
 

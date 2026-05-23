@@ -260,6 +260,7 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
                 "independent_holdout_min_validation_samples": 4,
                 "independent_holdout_min_lead_days": 10.0,
                 "tier_c_min_astrometry_observations": 6,
+                "tier_c_min_astrometry_arc_days": 1.0,
                 "tier_c_astrometry_fit_rms_arcsec_max": 2.0,
             }
         ),
@@ -291,6 +292,8 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "object_state_reference_rows_available_to_integrator": 1,
             "forecast_origin_leq_cutoff": True,
             "astrometry_observation_count": 8,
+            "astrometry_fit_retained_count": 8,
+            "astrometry_arc_days": 2.0,
             "astrometry_fit_rms_arcsec": 0.5,
         },
     }.items():

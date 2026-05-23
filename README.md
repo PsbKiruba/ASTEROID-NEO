@@ -159,6 +159,21 @@ are `jd_tdb` or `date_tdb`, `ra_deg`, `dec_deg`, and `observer_x_au`,
 `--allow-partial` flag is intentionally explicit: without it, threshold
 evaluation requires the configured minimum number of completed NEO targets.
 
+Real Tier C input CSVs can be prepared from public MPC astrometry and MPC
+observatory-code geometry:
+
+```bash
+python tools/fetch_mpc_astrometry.py \
+  --target 99942 \
+  --cutoff-date 2021-05-22 \
+  --output data/astrometry/apophis.csv \
+  --max-observations 64
+```
+
+The helper uses the MPC Observations API for ADES optical astrometry, the MPC
+Observatory Codes API for fixed-site parallax constants, and JPL Horizons Earth
+vectors to write observer positions in the selected dynamics frame.
+
 ## Online Data Sources
 
 The code retrieves authoritative input data at runtime:

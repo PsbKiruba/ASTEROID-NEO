@@ -60,6 +60,7 @@ class BenchmarkThresholds:
     independent_holdout_min_lead_days: float = 365.0
     independent_holdout_max_state_refresh_count: float = 0.0
     tier_c_min_astrometry_observations: int = 6
+    tier_c_min_astrometry_arc_days: float = 1.0
     tier_c_astrometry_fit_rms_arcsec_max: float = 2.0
     sensitivity_rmse_relative_drift_max: float = 0.15
     sensitivity_cad_anchor_rmse_relative_drift_max: float = 0.10
@@ -348,6 +349,8 @@ def _report_row(bundle: Path) -> dict[str, Any]:
         "object_state_reference_rows_available_to_integrator": _int_or_zero(diagnostics.get("object_state_reference_rows_available_to_integrator", 0)),
         "trust_claim": str(diagnostics.get("trust_claim", "")),
         "astrometry_observation_count": _int_or_zero(diagnostics.get("astrometry_observation_count", 0)),
+        "astrometry_fit_retained_count": _int_or_zero(diagnostics.get("astrometry_fit_retained_count", 0)),
+        "astrometry_arc_days": _float_or_nan(diagnostics.get("astrometry_arc_days")),
         "astrometry_fit_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_rms_arcsec")),
         "validation_mae_km": _float_or_nan(dynamics.get("validation_mae_km")),
         "validation_rmse_km": _float_or_nan(dynamics.get("validation_rmse_km")),
@@ -510,9 +513,18 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                         target,
                         mode,
                         "tier_c_astrometry_observation_count",
-                        row.get("astrometry_observation_count", 0),
+                        row.get("astrometry_fit_retained_count", row.get("astrometry_observation_count", 0)),
                         thresholds.tier_c_min_astrometry_observations,
-                        _pass_minimum(float(row.get("astrometry_observation_count", 0)), float(thresholds.tier_c_min_astrometry_observations)),
+                        _pass_minimum(float(row.get("astrometry_fit_retained_count", row.get("astrometry_observation_count", 0))), float(thresholds.tier_c_min_astrometry_observations)),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_astrometry_arc_days",
+                        row.get("astrometry_arc_days", float("nan")),
+                        thresholds.tier_c_min_astrometry_arc_days,
+                        _pass_minimum(float(row.get("astrometry_arc_days", float("nan"))), thresholds.tier_c_min_astrometry_arc_days),
                     ),
                     _check(
                         scope,
