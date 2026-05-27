@@ -155,9 +155,38 @@ python tools/benchmark_neos.py --dry-run --astrometry-root data/astrometry --inc
 Tier C CSV files are matched by target label or id, for example
 `data/astrometry/apophis.csv` or `data/astrometry/99942.csv`. Required columns
 are `jd_tdb` or `date_tdb`, `ra_deg`, `dec_deg`, and `observer_x_au`,
-`observer_y_au`, `observer_z_au` in the selected dynamics frame. The
+`observer_y_au`, `observer_z_au` in the selected dynamics frame. Strict runs
+should also carry `observer_vx_au_d`, `observer_vy_au_d`,
+`observer_vz_au_d`, `stn`, `astcat`, and per-observation uncertainty fields.
+If observer velocity columns are absent, Tier C estimates them by finite
+differencing the observer-position sequence. The
 `--allow-partial` flag is intentionally explicit: without it, threshold
-evaluation requires the configured minimum number of completed NEO targets.
+evaluation requires the configured full seven-NEO suite. Default Tier C gates
+also require at least 30 total and retained astrometric observations, at least
+two stations, at least a 7-day arc, observation-only OD seeding, held-out
+covariance calibration, SPICE-generated observer geometry, an accepted
+pre-forecast astrometry holdout gate, accepted post-forecast RMSE trust gates,
+target-aware CAD-anchor availability, mandatory non-NaN sensitivity-drift
+metrics, and the existing forecast/CAD hard-error thresholds. Apophis and
+Bennu are treated as CAD-anchor-required benchmark targets; objects with no
+CAD anchors in the requested window are reported as not applicable instead of
+being mislabeled as missing-CAD failures.
+
+The Tier C OD loop fits the state at the last retained pre-cutoff observation,
+then propagates that fitted state to the declared forecast cutoff. This avoids
+solving a poorly conditioned multi-year backward OD problem at every residual
+evaluation. Initial states are still observation-only: the seed pool combines a
+range-grid initializer with N-body endpoint shooting across the pre-cutoff
+angular arc. The broad benchmark profile now keeps four range-diverse seed
+candidates, stages the differential correction through short-arc,
+multi-night, and full-pre-cutoff masks, and runs the OD fit with the requested
+integrator instead of downgrading DOP853 to an RK4 shortcut. The default Tier C
+profile now enforces a recent-arc guard (`--astrometry-max-arc-days 180`) so a
+sparse multi-year astrometry bundle fails fast before the expensive OD solve;
+use a denser pre-cutoff bundle or deliberately relax that guard for a slower
+long-arc diagnostic. Benchmark execution also has a per-profile runtime guard;
+a timeout writes a failure `report.json` so threshold evaluation fails
+explicitly instead of hanging.
 
 Real Tier C input CSVs can be prepared from public MPC astrometry and MPC
 observatory-code geometry:
@@ -172,7 +201,13 @@ python tools/fetch_mpc_astrometry.py \
 
 The helper uses the MPC Observations API for ADES optical astrometry, the MPC
 Observatory Codes API for fixed-site parallax constants, and JPL Horizons Earth
-vectors to write observer positions in the selected dynamics frame.
+vectors to write observer positions and velocities in the selected dynamics
+frame. For stricter station geometry, use `--observer-geometry spice` with
+explicit `--spice-kernel` paths; this requires pinned `spiceypy` plus suitable
+SPK/PCK/LSK/FK kernels and fails closed if the kernels are unavailable.
+For Tier C runs, choose `--date-min` early enough to cover the pre-cutoff
+astrometry arc so the same planetary perturber vectors are available during the
+orbit-determination fit and the forward forecast.
 
 ## Online Data Sources
 
@@ -443,12 +478,19 @@ Purpose: propagation and force-model forecast testing.
 Trust claim: independent-style forecast.
 
 Tier C: Astrometry-only pre-cutoff forecast
-Starts at a declared cutoff from an angular least-squares fit to a pre-cutoff
-astrometry CSV. The cutoff Horizons state is used as the optimizer seed, not as
-a future refresh.
+Starts at a declared cutoff from a topocentric angular orbit-determination fit
+to a pre-cutoff astrometry CSV. Each trial state is propagated through the same
+N-body force model used for the forecast, compared against observer-centered
+RA/Dec with an iterative light-time correction, and weighted from ADES/MPC
+uncertainty fields with conservative catalog/date floors. The optimizer seed is
+generated from pre-cutoff astrometry only via topocentric range-grid candidates
+and staged N-body endpoint-shooting candidates, including far-range branches for
+non-Apophis targets; Horizons asteroid vectors are not used as an OD seed.
+Observer velocity is used for first-order aberration, and covariance is inflated
+from held-out pre-cutoff residuals when enough observations are available.
 Purpose: closest supported protocol to independent forecasting.
-Trust claim: strongest, but still not a replacement for professional orbit
-determination.
+Trust claim: strongest available in this repository, but still not a replacement
+for professional orbit determination.
 ```
 
 Examples:

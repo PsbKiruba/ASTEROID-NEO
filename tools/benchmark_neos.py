@@ -10,6 +10,7 @@ import json
 import math
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ class BenchmarkTarget:
     date_min: str
     date_max: str
     dist_max: str = "0.5"
+    require_cad_anchor: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,11 +44,18 @@ class BenchmarkProfile:
     prediction_mode: str = "single_arc_predictor"
     forecast_tier: str = "auto"
     astrometry_required: bool = False
+    astrometry_min_observations: int = 30
+    astrometry_max_fit_observations: int = 0
+    astrometry_seed_candidates: int = 16
+    astrometry_fit_max_nfev: int = 300
+    astrometry_holdout_observations: int = 2
+    astrometry_max_arc_days: float = 0.0
+    runtime_timeout_seconds: int = 900
 
 
 @dataclass(frozen=True)
 class BenchmarkThresholds:
-    min_completed_targets: int = 5
+    min_completed_targets: int = 7
     single_arc_validation_rmse_km_max: float = 500_000.0
     single_arc_nearest_cad_error_km_max: float = 5_000.0
     single_arc_cad_anchor_rmse_km_max: float = 25_000.0
@@ -59,22 +68,35 @@ class BenchmarkThresholds:
     independent_holdout_min_validation_samples: int = 365
     independent_holdout_min_lead_days: float = 365.0
     independent_holdout_max_state_refresh_count: float = 0.0
-    tier_c_min_astrometry_observations: int = 6
-    tier_c_min_astrometry_arc_days: float = 1.0
+    tier_c_min_astrometry_observations: int = 30
+    tier_c_min_astrometry_arc_days: float = 7.0
+    tier_c_min_astrometry_stations: int = 2
     tier_c_astrometry_fit_rms_arcsec_max: float = 2.0
+    tier_c_min_holdout_observations: int = 2
+    tier_c_required_seed_source: str = "observation_only_range_grid_multistart"
+    tier_c_required_covariance_calibration_status: str = "heldout_residual_inflated"
+    tier_c_required_observer_geometry_model: str = "spice_itrf93_to_j2000_ecliptic"
+    tier_c_required_preforecast_gate_status: str = "accepted"
+    tier_c_required_trust_status: str = "accepted"
+    tier_c_od_covariance_width90_km_max: float = 1.0e9
+    tier_c_require_cad_anchor: bool = True
+    tier_c_require_sensitivity_drift: bool = True
     sensitivity_rmse_relative_drift_max: float = 0.15
     sensitivity_cad_anchor_rmse_relative_drift_max: float = 0.10
 
 
 DEFAULT_TARGETS = [
-    BenchmarkTarget("apophis", "99942", "2026-04-27", "2030-12-31"),
-    BenchmarkTarget("bennu", "101955", "2026-01-01", "2032-12-31"),
+    BenchmarkTarget("apophis", "99942", "2026-04-27", "2030-12-31", require_cad_anchor=True),
+    BenchmarkTarget("bennu", "101955", "2026-01-01", "2032-12-31", require_cad_anchor=True),
     BenchmarkTarget("didymos", "65803", "2026-01-01", "2032-12-31"),
     BenchmarkTarget("ryugu", "162173", "2026-01-01", "2032-12-31"),
     BenchmarkTarget("phaethon", "3200", "2026-01-01", "2032-12-31"),
     BenchmarkTarget("eros", "433", "2026-01-01", "2032-12-31"),
     BenchmarkTarget("itokawa", "25143", "2026-01-01", "2032-12-31"),
 ]
+
+CAD_ANCHOR_REQUIRED_TARGETS = {target.target for target in DEFAULT_TARGETS if target.require_cad_anchor}
+MISSING_SENSITIVITY_DRIFT = 1.0e99
 
 
 DEFAULT_PROFILES = [
@@ -120,6 +142,12 @@ TIER_C_PROFILE = BenchmarkProfile(
     prediction_mode="tier_c_astrometry_pre_cutoff_forecast",
     forecast_tier="C",
     astrometry_required=True,
+    astrometry_max_fit_observations=48,
+    astrometry_seed_candidates=4,
+    astrometry_fit_max_nfev=80,
+    astrometry_holdout_observations=4,
+    astrometry_max_arc_days=180.0,
+    runtime_timeout_seconds=1800,
 )
 
 
@@ -156,6 +184,85 @@ def _date_plus_days(date_text: str, days: float) -> str:
     return (base + dt.timedelta(days=float(days))).isoformat()
 
 
+def _jd_to_date(jd_value: float) -> str:
+    jd = float(jd_value) + 0.5
+    z = int(jd)
+    f = jd - z
+    if z < 2299161:
+        a = z
+    else:
+        alpha = int((z - 1867216.25) / 36524.25)
+        a = z + 1 + alpha - int(alpha / 4)
+    b = a + 1524
+    c = int((b - 122.1) / 365.25)
+    d = int(365.25 * c)
+    e = int((b - d) / 30.6001)
+    day = b - d - int(30.6001 * e) + f
+    month = e - 1 if e < 14 else e - 13
+    year = c - 4716 if month > 2 else c - 4715
+    return dt.date(int(year), int(month), int(day)).isoformat()
+
+
+def _astrometry_start_date(path: Path) -> str | None:
+    try:
+        with path.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            dates: list[str] = []
+            for row in reader:
+                if row.get("date_tdb"):
+                    dates.append(str(row["date_tdb"])[:10])
+                elif row.get("jd_tdb"):
+                    dates.append(_jd_to_date(float(row["jd_tdb"])))
+            return min(dates) if dates else None
+    except (OSError, ValueError):
+        return None
+
+
+def _astrometry_window_start_date(
+    path: Path,
+    requested_start: str,
+    cutoff_date: str | None,
+    min_observations: int,
+    max_fit_observations: int,
+    max_arc_days: float = 0.0,
+) -> str:
+    try:
+        with path.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            dates: list[str] = []
+            for row in reader:
+                if row.get("date_tdb"):
+                    date_text = str(row["date_tdb"])[:10]
+                elif row.get("jd_tdb"):
+                    date_text = _jd_to_date(float(row["jd_tdb"]))
+                else:
+                    continue
+                if cutoff_date and date_text > cutoff_date:
+                    continue
+                dates.append(date_text)
+    except (OSError, ValueError):
+        return requested_start
+    dates = sorted(dates)
+    if not dates:
+        return requested_start
+    if float(max_arc_days or 0.0) > 0.0:
+        latest = dt.date.fromisoformat(dates[-1])
+        window_start = latest - dt.timedelta(days=float(max_arc_days))
+        recent_count = sum(1 for date_text in dates if dt.date.fromisoformat(date_text) >= window_start)
+        if recent_count >= int(min_observations):
+            requested_date = dt.date.fromisoformat(str(requested_start)[:10])
+            if requested_date <= latest:
+                return max(requested_start, window_start.isoformat())
+            return window_start.isoformat()
+        return window_start.isoformat()
+    requested_count = sum(1 for date_text in dates if date_text >= requested_start)
+    if requested_count >= int(min_observations):
+        return requested_start
+    target_count = int(max_fit_observations) if int(max_fit_observations) > 0 else int(min_observations)
+    target_count = max(int(min_observations), target_count)
+    return dates[max(0, len(dates) - target_count)]
+
+
 def _find_astrometry_csv(astrometry_root: Path | None, target: BenchmarkTarget) -> Path | None:
     if astrometry_root is None:
         return None
@@ -190,13 +297,25 @@ def _profile_command(
         if profile.validation_holdout_days > 0.0
         else None
     )
+    command_date_min = target.date_min
+    astrometry_start_date = command_date_min
+    if astrometry_csv is not None and profile.forecast_tier == "C":
+        astrometry_start_date = _astrometry_window_start_date(
+            astrometry_csv,
+            target.date_min,
+            validation_start_date,
+            profile.astrometry_min_observations,
+            profile.astrometry_max_fit_observations,
+            profile.astrometry_max_arc_days,
+        )
+        command_date_min = min(target.date_min, _date_plus_days(astrometry_start_date, -3.0))
     command = [
         sys.executable,
         str(ROOT / "astro.py"),
         "--target",
         target.target,
         "--date-min",
-        target.date_min,
+        command_date_min,
         "--date-max",
         target.date_max,
         "--dist-max",
@@ -232,7 +351,26 @@ def _profile_command(
     if validation_start_date:
         command.extend(["--validation-start-date", validation_start_date])
     if astrometry_csv is not None:
-        command.extend(["--astrometry-csv", str(astrometry_csv), "--astrometry-min-observations", "6"])
+        command.extend(
+            [
+                "--astrometry-csv",
+                str(astrometry_csv),
+                "--astrometry-min-observations",
+                str(profile.astrometry_min_observations),
+                "--astrometry-max-fit-observations",
+                str(profile.astrometry_max_fit_observations),
+                "--astrometry-seed-candidates",
+                str(profile.astrometry_seed_candidates),
+                "--astrometry-fit-max-nfev",
+                str(profile.astrometry_fit_max_nfev),
+                "--astrometry-holdout-observations",
+                str(profile.astrometry_holdout_observations),
+                "--astrometry-max-arc-days",
+                f"{profile.astrometry_max_arc_days:g}",
+                "--astrometry-start-date",
+                astrometry_start_date,
+            ]
+        )
     return output_dir, command
 
 
@@ -260,7 +398,8 @@ def build_manifest(
                 {
                     "target_label": target.label,
                     "target": target.target,
-                    "date_min": target.date_min,
+                    "cad_anchor_required": bool(target.require_cad_anchor),
+                    "date_min": command[command.index("--date-min") + 1],
                     "date_max": target.date_max,
                     "dist_max": target.dist_max,
                     "profile": profile.label,
@@ -270,6 +409,8 @@ def build_manifest(
                     "validation_holdout_days": profile.validation_holdout_days,
                     "validation_start_date": validation_start_date,
                     "astrometry_csv": str(astrometry_csv or ""),
+                    "astrometry_max_arc_days": float(profile.astrometry_max_arc_days),
+                    "runtime_timeout_seconds": int(profile.runtime_timeout_seconds),
                     "output_dir": str(output_dir),
                     "command": command,
                 }
@@ -284,6 +425,7 @@ def write_manifest(output_root: Path, rows: list[dict[str, Any]]) -> None:
         fieldnames = [
             "target_label",
             "target",
+            "cad_anchor_required",
             "date_min",
             "date_max",
             "dist_max",
@@ -294,12 +436,85 @@ def write_manifest(output_root: Path, rows: list[dict[str, Any]]) -> None:
             "validation_holdout_days",
             "validation_start_date",
             "astrometry_csv",
+            "astrometry_max_arc_days",
+            "runtime_timeout_seconds",
             "output_dir",
             "command",
         ]
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def write_runtime_failure_report(
+    row: dict[str, Any],
+    *,
+    failure_kind: str,
+    message: str,
+    returncode: int | None,
+    elapsed_seconds: float,
+    timeout_seconds: int,
+) -> Path:
+    output_dir = Path(str(row["output_dir"]))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report_path = output_dir / "report.json"
+    forecast_tier = str(row.get("forecast_tier", ""))
+    prediction_mode = str(row.get("prediction_mode", "benchmark_runtime_failure"))
+    diagnostics = {
+        "prediction_mode": prediction_mode,
+        "forecast_tier": forecast_tier,
+        "forecast_protocol": str(row.get("prediction_mode", "")),
+        "trust_claim": "not forecast evidence; benchmark job failed before producing a scientific report",
+        "benchmark_runtime_status": "failed",
+        "benchmark_failure_kind": failure_kind,
+        "benchmark_failure_message": message,
+        "benchmark_returncode": returncode,
+        "benchmark_elapsed_seconds": float(elapsed_seconds),
+        "benchmark_timeout_seconds": int(timeout_seconds),
+        "state_refresh_count": float(row.get("state_refresh_days", 0.0) or 0.0),
+        "future_object_state_use": "unknown",
+        "object_state_reference_rows_available_to_integrator": 0,
+        "forecast_origin_leq_cutoff": False,
+        "validation_sample_count": 0,
+        "forecast_lead_time_days": float(row.get("validation_holdout_days", 0.0) or 0.0),
+        "pre_cutoff_arc_days": float(row.get("validation_holdout_days", 0.0) or 0.0),
+    }
+    if forecast_tier == "C":
+        diagnostics.update(
+            {
+                "initial_state_source": "failed_before_initial_state",
+                "astrometry_preforecast_gate_status": "rejected",
+                "tier_c_forecast_trust_status": "rejected-before-forecast-trust",
+                "astrometry_covariance_calibration_status": "failed-before-covariance-calibration",
+                "od_covariance_forecast_status": "failed-before-covariance-forecast",
+                "astrometry_uses_horizons_seed": False,
+            }
+        )
+    report = {
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "target": str(row.get("target", "")),
+        "standard": {"source": "benchmark runtime guard"},
+        "hypothesis": {},
+        "object": {"fullname": str(row.get("target_label", ""))},
+        "dynamics": {
+            "enabled": True,
+            "method": "Benchmark runtime guard failure report",
+            "n_samples": 0,
+            "horizons_step": "",
+            "integrator": "",
+            "validation_mae_km": None,
+            "validation_rmse_km": None,
+            "cad_validation_error_km": None,
+            "numerical_diagnostics": diagnostics,
+            "anchor_validation": [],
+            "figures": [],
+            "tables": [],
+            "publication_assets": [],
+            "caveats": ["This is a benchmark failure sentinel, not a scientific propagation result."],
+        },
+    }
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report_path
 
 
 def load_thresholds(path: Path | None) -> BenchmarkThresholds:
@@ -318,13 +533,20 @@ def _report_row(bundle: Path) -> dict[str, Any]:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     dynamics = report.get("dynamics", {})
     diagnostics = dynamics.get("numerical_diagnostics", {})
+    geometry_models = diagnostics.get("astrometry_observer_geometry_models", "")
+    if isinstance(geometry_models, list):
+        geometry_models_text = ",".join(str(value) for value in geometry_models)
+    else:
+        geometry_models_text = str(geometry_models)
     state_refresh_count = _float_or_nan(diagnostics.get("state_refresh_count", 0.0))
     mode = str(diagnostics.get("prediction_mode") or "")
     if not mode:
         mode = "osculating_reconstruction" if state_refresh_count > 0.0 else "single_arc_predictor"
+    target = str(report.get("target", ""))
+    cad_anchor_required = bool(target in CAD_ANCHOR_REQUIRED_TARGETS)
     return {
         "bundle": str(bundle),
-        "target": str(report.get("target", "")),
+        "target": target,
         "object": str(report.get("object", {}).get("fullname", "")),
         "prediction_mode": mode,
         "n_samples": int(dynamics.get("n_samples", 0) or 0),
@@ -350,8 +572,36 @@ def _report_row(bundle: Path) -> dict[str, Any]:
         "trust_claim": str(diagnostics.get("trust_claim", "")),
         "astrometry_observation_count": _int_or_zero(diagnostics.get("astrometry_observation_count", 0)),
         "astrometry_fit_retained_count": _int_or_zero(diagnostics.get("astrometry_fit_retained_count", 0)),
+        "astrometry_fit_holdout_count": _int_or_zero(diagnostics.get("astrometry_fit_holdout_count", 0)),
+        "astrometry_station_count": _int_or_zero(diagnostics.get("astrometry_station_count", 0)),
+        "astrometry_fit_initial_guess_source": str(diagnostics.get("astrometry_fit_initial_guess_source", "")),
+        "astrometry_uses_horizons_seed": str(diagnostics.get("astrometry_uses_horizons_seed", "")),
+        "astrometry_observer_geometry_models": geometry_models_text,
+        "astrometry_covariance_calibration_status": str(diagnostics.get("astrometry_covariance_calibration_status", "")),
+        "astrometry_covariance_inflation_factor": _float_or_nan(diagnostics.get("astrometry_covariance_inflation_factor")),
         "astrometry_arc_days": _float_or_nan(diagnostics.get("astrometry_arc_days")),
         "astrometry_fit_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_rms_arcsec")),
+        "astrometry_fit_holdout_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_holdout_rms_arcsec")),
+        "astrometry_preforecast_gate_status": str(diagnostics.get("astrometry_preforecast_gate_status", "")),
+        "tier_c_forecast_trust_status": str(diagnostics.get("tier_c_forecast_trust_status", "")),
+        "tier_c_forecast_rmse_gate_status": str(diagnostics.get("tier_c_forecast_rmse_gate_status", "")),
+        "tier_c_cad_anchor_gate_status": str(diagnostics.get("tier_c_cad_anchor_gate_status", "")),
+        "tier_c_nearest_cad_gate_status": str(diagnostics.get("tier_c_nearest_cad_gate_status", "")),
+        "tier_c_sensitivity_rmse_gate_status": str(diagnostics.get("tier_c_sensitivity_rmse_gate_status", "")),
+        "tier_c_sensitivity_cad_anchor_gate_status": str(diagnostics.get("tier_c_sensitivity_cad_anchor_gate_status", "")),
+        "od_covariance_forecast_status": str(diagnostics.get("od_covariance_forecast_status", "")),
+        "od_covariance_width90_km_median_validation": _float_or_nan(diagnostics.get("od_covariance_width90_km_median_validation")),
+        "cad_anchor_required": cad_anchor_required,
+        "cad_anchor_count": _int_or_zero(diagnostics.get("cad_anchor_count", len(dynamics.get("anchor_validation", []) or []))),
+        "cad_anchor_scored_count": _int_or_zero(diagnostics.get("cad_anchor_scored_count", 0)),
+        "cad_anchor_gate_applicability": str(diagnostics.get("cad_anchor_gate_applicability", "")),
+        "sensitivity_sweep_count": _int_or_zero(diagnostics.get("sensitivity_sweep_count", 0)),
+        "sensitivity_rmse_drift_status": str(diagnostics.get("sensitivity_rmse_drift_status", "")),
+        "sensitivity_cad_anchor_drift_status": str(diagnostics.get("sensitivity_cad_anchor_drift_status", "")),
+        "sensitivity_rmse_relative_drift": _float_or_nan(diagnostics.get("sensitivity_rmse_relative_drift")),
+        "sensitivity_cad_anchor_rmse_relative_drift": _float_or_nan(diagnostics.get("sensitivity_cad_anchor_rmse_relative_drift")),
+        "benchmark_runtime_status": str(diagnostics.get("benchmark_runtime_status", "completed")),
+        "benchmark_failure_kind": str(diagnostics.get("benchmark_failure_kind", "")),
         "validation_mae_km": _float_or_nan(dynamics.get("validation_mae_km")),
         "validation_rmse_km": _float_or_nan(dynamics.get("validation_rmse_km")),
         "nearest_cad_error_km": _float_or_nan(dynamics.get("cad_validation_error_km")),
@@ -398,10 +648,21 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
     tier = str(row.get("forecast_tier", ""))
     scope = str(row["bundle"])
     target = str(row["target"])
+    checks = [
+        _check(
+            scope,
+            target,
+            mode,
+            "benchmark_runtime_status",
+            row.get("benchmark_runtime_status", ""),
+            "completed",
+            bool(row.get("benchmark_runtime_status", "") == "completed"),
+        )
+    ]
     if tier in {"B", "C"} or mode == "independent_holdout_forecast":
         future_state_use = str(row.get("future_object_state_use", ""))
         prefix = "tier_b" if tier == "B" else "tier_c" if tier == "C" else "independent"
-        checks = [
+        checks.extend([
             _check(
                 scope,
                 target,
@@ -483,7 +744,7 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                 thresholds.independent_holdout_nearest_cad_error_km_max,
                 _pass_metric(abs(row["nearest_cad_error_km"]), thresholds.independent_holdout_nearest_cad_error_km_max),
             ),
-        ]
+        ])
         if tier == "B":
             checks.append(
                 _check(
@@ -512,7 +773,16 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                         scope,
                         target,
                         mode,
-                        "tier_c_astrometry_observation_count",
+                        "tier_c_astrometry_total_observation_count",
+                        row.get("astrometry_observation_count", 0),
+                        thresholds.tier_c_min_astrometry_observations,
+                        _pass_minimum(float(row.get("astrometry_observation_count", 0)), float(thresholds.tier_c_min_astrometry_observations)),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_astrometry_retained_observation_count",
                         row.get("astrometry_fit_retained_count", row.get("astrometry_observation_count", 0)),
                         thresholds.tier_c_min_astrometry_observations,
                         _pass_minimum(float(row.get("astrometry_fit_retained_count", row.get("astrometry_observation_count", 0))), float(thresholds.tier_c_min_astrometry_observations)),
@@ -530,28 +800,206 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                         scope,
                         target,
                         mode,
+                        "tier_c_astrometry_station_count",
+                        row.get("astrometry_station_count", 0),
+                        thresholds.tier_c_min_astrometry_stations,
+                        _pass_minimum(float(row.get("astrometry_station_count", 0)), float(thresholds.tier_c_min_astrometry_stations)),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
                         "tier_c_astrometry_fit_rms_arcsec",
                         row.get("astrometry_fit_rms_arcsec", float("nan")),
                         thresholds.tier_c_astrometry_fit_rms_arcsec_max,
                         _pass_metric(float(row.get("astrometry_fit_rms_arcsec", float("nan"))), thresholds.tier_c_astrometry_fit_rms_arcsec_max),
                     ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_holdout_rms_arcsec",
+                        row.get("astrometry_fit_holdout_rms_arcsec", float("nan")),
+                        thresholds.tier_c_astrometry_fit_rms_arcsec_max,
+                        _pass_metric(float(row.get("astrometry_fit_holdout_rms_arcsec", float("nan"))), thresholds.tier_c_astrometry_fit_rms_arcsec_max),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_preforecast_gate_status",
+                        row.get("astrometry_preforecast_gate_status", ""),
+                        thresholds.tier_c_required_preforecast_gate_status,
+                        bool(row.get("astrometry_preforecast_gate_status", "") == thresholds.tier_c_required_preforecast_gate_status),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_forecast_trust_status",
+                        row.get("tier_c_forecast_trust_status", ""),
+                        thresholds.tier_c_required_trust_status,
+                        bool(row.get("tier_c_forecast_trust_status", "") == thresholds.tier_c_required_trust_status),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_forecast_rmse_gate_status",
+                        row.get("tier_c_forecast_rmse_gate_status", ""),
+                        "accepted",
+                        bool(row.get("tier_c_forecast_rmse_gate_status", "") == "accepted"),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_no_horizons_seed",
+                        row.get("astrometry_uses_horizons_seed", ""),
+                        False,
+                        bool(str(row.get("astrometry_uses_horizons_seed", "")).lower() == "false"),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_observation_only_seed_source",
+                        row.get("astrometry_fit_initial_guess_source", ""),
+                        thresholds.tier_c_required_seed_source,
+                        bool(row.get("astrometry_fit_initial_guess_source", "") == thresholds.tier_c_required_seed_source),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_spice_grade_observer_geometry",
+                        row.get("astrometry_observer_geometry_models", ""),
+                        thresholds.tier_c_required_observer_geometry_model,
+                        bool(thresholds.tier_c_required_observer_geometry_model in str(row.get("astrometry_observer_geometry_models", ""))),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_holdout_observation_count",
+                        row.get("astrometry_fit_holdout_count", 0),
+                        thresholds.tier_c_min_holdout_observations,
+                        _pass_minimum(float(row.get("astrometry_fit_holdout_count", 0)), float(thresholds.tier_c_min_holdout_observations)),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_covariance_calibration_status",
+                        row.get("astrometry_covariance_calibration_status", ""),
+                        thresholds.tier_c_required_covariance_calibration_status,
+                        bool(row.get("astrometry_covariance_calibration_status", "") == thresholds.tier_c_required_covariance_calibration_status),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_od_covariance_forecast_status",
+                        row.get("od_covariance_forecast_status", ""),
+                        "ok",
+                        bool(row.get("od_covariance_forecast_status") == "ok"),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_od_covariance_width90",
+                        row.get("od_covariance_width90_km_median_validation", float("nan")),
+                        thresholds.tier_c_od_covariance_width90_km_max,
+                        _pass_metric(float(row.get("od_covariance_width90_km_median_validation", float("nan"))), thresholds.tier_c_od_covariance_width90_km_max),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_cad_anchor_requirement",
+                        "required" if bool(row.get("cad_anchor_required", False)) else "not_required",
+                        "available_when_required",
+                        bool(
+                            (not thresholds.tier_c_require_cad_anchor)
+                            or (not row.get("cad_anchor_required", False))
+                            or math.isfinite(float(row.get("cad_anchor_rmse_km", float("nan"))))
+                        ),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_cad_anchor_available_when_required",
+                        math.isfinite(float(row.get("cad_anchor_rmse_km", float("nan")))),
+                        True if bool(row.get("cad_anchor_required", False)) else "not_required",
+                        bool(
+                            (not thresholds.tier_c_require_cad_anchor)
+                            or (not row.get("cad_anchor_required", False))
+                            or math.isfinite(float(row.get("cad_anchor_rmse_km", float("nan"))))
+                        ),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_sensitivity_sweep_count",
+                        row.get("sensitivity_sweep_count", 0),
+                        2 if thresholds.tier_c_require_sensitivity_drift else 1,
+                        True
+                        if not thresholds.tier_c_require_sensitivity_drift
+                        else _pass_minimum(float(row.get("sensitivity_sweep_count", 0)), 2.0),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_sensitivity_rmse_relative_drift",
+                        row.get("sensitivity_rmse_relative_drift", float("nan")),
+                        thresholds.sensitivity_rmse_relative_drift_max,
+                        (
+                            _pass_metric(float(row.get("sensitivity_rmse_relative_drift", float("nan"))), thresholds.sensitivity_rmse_relative_drift_max)
+                            if not thresholds.tier_c_require_sensitivity_drift
+                            else bool(
+                                math.isfinite(float(row.get("sensitivity_rmse_relative_drift", float("nan"))))
+                                and float(row.get("sensitivity_rmse_relative_drift", float("nan"))) <= thresholds.sensitivity_rmse_relative_drift_max
+                            )
+                        ),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_sensitivity_cad_anchor_rmse_relative_drift",
+                        row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan")),
+                        thresholds.sensitivity_cad_anchor_rmse_relative_drift_max,
+                        (
+                            _pass_metric(float(row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan"))), thresholds.sensitivity_cad_anchor_rmse_relative_drift_max)
+                            if not thresholds.tier_c_require_sensitivity_drift
+                            else bool(
+                                math.isfinite(float(row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan"))))
+                                and float(row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan"))) <= thresholds.sensitivity_cad_anchor_rmse_relative_drift_max
+                            )
+                        ),
+                    ),
                 ]
             )
         return checks
     if tier == "A" or mode in {"osculating_reconstruction", "tier_a_reconstruction"}:
-        checks = [
+        metric_checks = [
             ("reconstruction_error", row["validation_rmse_km"], thresholds.reconstruction_validation_rmse_km_max),
             ("reconstruction_cad_anchor_residual", row["cad_anchor_rmse_km"], thresholds.reconstruction_cad_anchor_rmse_km_max),
             ("reconstruction_nearest_cad_error", abs(row["nearest_cad_error_km"]), thresholds.reconstruction_nearest_cad_error_km_max),
         ]
     else:
-        checks = [
+        metric_checks = [
             ("single_arc_forecast_error", row["validation_rmse_km"], thresholds.single_arc_validation_rmse_km_max),
             ("single_arc_cad_anchor_residual", row["cad_anchor_rmse_km"], thresholds.single_arc_cad_anchor_rmse_km_max),
             ("single_arc_nearest_cad_error", abs(row["nearest_cad_error_km"]), thresholds.single_arc_nearest_cad_error_km_max),
         ]
     out: list[dict[str, Any]] = []
-    for name, value, limit in checks:
+    out.extend(checks)
+    for name, value, limit in metric_checks:
         out.append(_check(scope, target, mode, name, value, limit, _pass_metric(value, limit)))
     return out
 
@@ -562,6 +1010,91 @@ def _relative_spread(values: list[float]) -> float:
         return 0.0
     center = max(float(sorted(finite)[len(finite) // 2]), 1e-12)
     return (max(finite) - min(finite)) / center
+
+
+def _annotate_sensitivity_metrics(rows: list[dict[str, Any]], thresholds: BenchmarkThresholds) -> list[dict[str, Any]]:
+    annotated = [dict(row) for row in rows]
+    index: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in annotated:
+        index.setdefault((str(row.get("target", "")), str(row.get("prediction_mode", ""))), []).append(row)
+
+    for key, group in index.items():
+        target, mode = key
+        sweep_count = len(group)
+        rmse_values = [float(row.get("validation_rmse_km", float("nan"))) for row in group]
+        rmse_drift = _relative_spread(rmse_values) if sweep_count >= 2 else MISSING_SENSITIVITY_DRIFT
+        finite_anchor_values = [float(row.get("cad_anchor_rmse_km", float("nan"))) for row in group if _finite(float(row.get("cad_anchor_rmse_km", float("nan"))))]
+        cad_required = bool(target in CAD_ANCHOR_REQUIRED_TARGETS)
+        if len(finite_anchor_values) >= 2:
+            anchor_drift = _relative_spread(finite_anchor_values)
+            anchor_status = "computed"
+        elif not cad_required and not finite_anchor_values:
+            anchor_drift = 0.0
+            anchor_status = "not_applicable_no_required_cad_anchors"
+        else:
+            anchor_drift = MISSING_SENSITIVITY_DRIFT
+            anchor_status = "missing_required_cad_sensitivity_sweep"
+        rmse_status = "computed" if sweep_count >= 2 else "missing_required_sensitivity_sweep"
+        for row in group:
+            existing_rmse = float(row.get("sensitivity_rmse_relative_drift", float("nan")))
+            if not _finite(existing_rmse):
+                row["sensitivity_rmse_relative_drift"] = rmse_drift
+                row["sensitivity_rmse_drift_status"] = rmse_status
+            else:
+                row["sensitivity_rmse_drift_status"] = row.get("sensitivity_rmse_drift_status") or "reported_by_bundle"
+            existing_anchor = float(row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan")))
+            if not _finite(existing_anchor):
+                row["sensitivity_cad_anchor_rmse_relative_drift"] = anchor_drift
+                row["sensitivity_cad_anchor_drift_status"] = anchor_status
+            else:
+                row["sensitivity_cad_anchor_drift_status"] = row.get("sensitivity_cad_anchor_drift_status") or "reported_by_bundle"
+            row["sensitivity_sweep_count"] = max(int(row.get("sensitivity_sweep_count", 0) or 0), sweep_count)
+    return annotated
+
+
+def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: BenchmarkThresholds) -> list[dict[str, Any]]:
+    annotated = [dict(row) for row in rows]
+    for row in annotated:
+        if str(row.get("forecast_tier", "")) != "C":
+            continue
+        rmse = float(row.get("validation_rmse_km", float("nan")))
+        forecast_rmse_ok = _finite(rmse) and rmse <= thresholds.independent_holdout_validation_rmse_km_max
+        if not str(row.get("tier_c_forecast_rmse_gate_status", "")).strip():
+            row["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_ok else "rejected"
+
+        cad_required = bool(row.get("cad_anchor_required", False)) and bool(thresholds.tier_c_require_cad_anchor)
+        cad_rmse = float(row.get("cad_anchor_rmse_km", float("nan")))
+        cad_anchor_ok = (not cad_required) or (_finite(cad_rmse) and cad_rmse <= thresholds.independent_holdout_cad_anchor_rmse_km_max)
+        nearest_cad = abs(float(row.get("nearest_cad_error_km", float("nan"))))
+        nearest_cad_ok = (not cad_required) or (_finite(nearest_cad) and nearest_cad <= thresholds.independent_holdout_nearest_cad_error_km_max)
+        sensitivity_rmse = float(row.get("sensitivity_rmse_relative_drift", float("nan")))
+        sensitivity_cad = float(row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan")))
+        sensitivity_count_ok = (not thresholds.tier_c_require_sensitivity_drift) or int(row.get("sensitivity_sweep_count", 0) or 0) >= 2
+        sensitivity_rmse_ok = (
+            not thresholds.tier_c_require_sensitivity_drift
+            or (_finite(sensitivity_rmse) and sensitivity_rmse <= thresholds.sensitivity_rmse_relative_drift_max)
+        )
+        sensitivity_cad_ok = (
+            not thresholds.tier_c_require_sensitivity_drift
+            or ((not cad_required and not _finite(cad_rmse)) or (_finite(sensitivity_cad) and sensitivity_cad <= thresholds.sensitivity_cad_anchor_rmse_relative_drift_max))
+        )
+        preforecast_ok = str(row.get("astrometry_preforecast_gate_status", "")) == thresholds.tier_c_required_preforecast_gate_status
+        trust_ok = bool(
+            preforecast_ok
+            and forecast_rmse_ok
+            and cad_anchor_ok
+            and nearest_cad_ok
+            and sensitivity_count_ok
+            and sensitivity_rmse_ok
+            and sensitivity_cad_ok
+        )
+        if not trust_ok:
+            row["tier_c_forecast_trust_status"] = "rejected-forecast-gates"
+            if str(row.get("trust_claim", "")).startswith("independent-style forecast"):
+                row["trust_claim"] = "not forecast evidence; benchmark evaluator rejected Tier C forecast gates"
+        elif not str(row.get("tier_c_forecast_trust_status", "")).strip():
+            row["tier_c_forecast_trust_status"] = thresholds.tier_c_required_trust_status
+    return annotated
 
 
 def _drift_thresholds(rows: list[dict[str, Any]], thresholds: BenchmarkThresholds) -> list[dict[str, Any]]:
@@ -605,6 +1138,8 @@ def evaluate_thresholds(
     thresholds: BenchmarkThresholds,
     allow_partial: bool,
 ) -> tuple[list[dict[str, Any]], bool]:
+    rows[:] = _annotate_sensitivity_metrics(rows, thresholds)
+    rows[:] = _annotate_derived_tier_c_gates(rows, thresholds)
     checks: list[dict[str, Any]] = []
     targets = sorted({str(row["target"]) for row in rows if row.get("target")})
     if not allow_partial:
@@ -676,6 +1211,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--output-root", type=Path, default=ROOT / "outputs" / "neo_benchmarks")
     parser.add_argument("--thresholds", type=Path, help="Optional JSON file overriding benchmark thresholds.")
     parser.add_argument("--execute", action="store_true", help="Run the planned benchmark commands.")
+    parser.add_argument("--resume", action="store_true", help="Skip planned runs whose report.json already exists.")
+    parser.add_argument("--continue-on-error", action="store_true", help="Continue executing later benchmark runs after a command failure.")
     parser.add_argument("--dry-run", action="store_true", help="Write and print the benchmark manifest only.")
     parser.add_argument("--evaluate", action="store_true", help="Evaluate completed benchmark report.json files.")
     parser.add_argument("--bundle", action="append", type=Path, default=[], help="Additional output bundle to evaluate.")
@@ -685,6 +1222,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-runs", type=int, default=0, help="Limit planned/executed benchmark runs; 0 means all.")
     parser.add_argument("--astrometry-root", type=Path, default=None, help="Optional directory containing Tier C astrometry CSV files by target label or id.")
     parser.add_argument("--include-tier-c", action="store_true", help="Include Tier C profiles when matching astrometry CSV files are available.")
+    parser.add_argument("--job-timeout-seconds", type=int, default=0, help="Override per-profile benchmark runtime guard; 0 uses the profile default.")
     return parser.parse_args(argv)
 
 
@@ -722,11 +1260,91 @@ def main(argv: list[str] | None = None) -> int:
     print(f"planned {len(manifest)} benchmark runs under {args.output_root}")
     for row in manifest:
         print(" ".join(row["command"]))
-    if not args.execute:
+    if args.dry_run or not args.execute:
         return 0
+    failures: list[dict[str, Any]] = []
     for row in manifest:
         print(f"\n=== running {row['target_label']} / {row['profile']} ===")
-        subprocess.run(row["command"], cwd=ROOT, check=True)
+        report_path = Path(str(row["output_dir"])) / "report.json"
+        if args.resume and report_path.exists():
+            print(f"skipping existing report: {report_path}")
+            continue
+        timeout_seconds = int(args.job_timeout_seconds or row.get("runtime_timeout_seconds", 0) or 0)
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                row["command"],
+                cwd=ROOT,
+                check=False,
+                timeout=timeout_seconds if timeout_seconds > 0 else None,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed = time.monotonic() - started
+            report_path = write_runtime_failure_report(
+                row,
+                failure_kind="timeout",
+                message=f"benchmark job exceeded {timeout_seconds} seconds",
+                returncode=None,
+                elapsed_seconds=elapsed,
+                timeout_seconds=timeout_seconds,
+            )
+            failure = {
+                "target_label": row["target_label"],
+                "target": row["target"],
+                "profile": row["profile"],
+                "returncode": None,
+                "failure_kind": "timeout",
+                "elapsed_seconds": elapsed,
+                "timeout_seconds": timeout_seconds,
+                "output_dir": row["output_dir"],
+                "report": str(report_path),
+                "command": row["command"],
+            }
+            failures.append(failure)
+            print(
+                f"FAILED {row['target_label']} / {row['profile']} with timeout after {elapsed:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not args.continue_on_error:
+                raise subprocess.CalledProcessError(124, row["command"]) from exc
+            continue
+        elapsed = time.monotonic() - started
+        if result.returncode != 0:
+            report_path = write_runtime_failure_report(
+                row,
+                failure_kind="nonzero-exit",
+                message=f"benchmark command exited with return code {result.returncode}",
+                returncode=int(result.returncode),
+                elapsed_seconds=elapsed,
+                timeout_seconds=timeout_seconds,
+            )
+            failure = {
+                "target_label": row["target_label"],
+                "target": row["target"],
+                "profile": row["profile"],
+                "returncode": int(result.returncode),
+                "failure_kind": "nonzero-exit",
+                "elapsed_seconds": elapsed,
+                "timeout_seconds": timeout_seconds,
+                "output_dir": row["output_dir"],
+                "report": str(report_path),
+                "command": row["command"],
+            }
+            failures.append(failure)
+            print(
+                f"FAILED {row['target_label']} / {row['profile']} "
+                f"with return code {result.returncode}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not args.continue_on_error:
+                raise subprocess.CalledProcessError(result.returncode, row["command"])
+    if failures:
+        failure_path = args.output_root / "benchmark_failures.json"
+        failure_path.write_text(json.dumps(failures, indent=2), encoding="utf-8")
+        print(f"wrote {failure_path}", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import asteroid_neo as neo
 import neo_infographic_viewer as viewer
+from tools import benchmark_neos as bench
 
 
 FIXTURE_BUNDLE = Path(__file__).parent / "fixtures" / "dense_bundle"
@@ -96,6 +99,173 @@ def test_forecast_origin_index_uses_last_pre_cutoff_sample() -> None:
     assert neo._forecast_origin_index(jd, 13.0) == 3
     with pytest.raises(neo.SourceError):
         neo._forecast_origin_index(jd, 9.9)
+
+
+def test_tier_c_astrometry_fit_uses_nbody_od_model(tmp_path: Path) -> None:
+    cutoff_jd = 2460000.5
+    state = [1.0, 0.2, 0.1, 8.0e-4, -3.0e-4, 1.0e-4]
+
+    def ra_dec_from_ecliptic_unit(ecl: list[float]) -> tuple[float, float]:
+        ce = math.cos(neo.J2000_OBLIQUITY_RAD)
+        se = math.sin(neo.J2000_OBLIQUITY_RAD)
+        equatorial = [ecl[0], ce * ecl[1] - se * ecl[2], se * ecl[1] + ce * ecl[2]]
+        return math.degrees(math.atan2(equatorial[1], equatorial[0])) % 360.0, math.degrees(math.asin(equatorial[2]))
+
+    csv_path = tmp_path / "astrometry.csv"
+    rows = [
+        "jd_tdb,ra_deg,dec_deg,observer_x_au,observer_y_au,observer_z_au,observer_vx_au_d,observer_vy_au_d,observer_vz_au_d,sigma_arcsec,stn,astcat,obsid,observer_geometry",
+    ]
+    for i in range(10):
+        jd = cutoff_jd - 9 + i
+        dt = jd - cutoff_jd
+        obj = [state[k] + state[k + 3] * dt for k in range(3)]
+        observer = [0.06 * math.cos(0.25 * i), 0.05 * math.sin(0.31 * i), 0.02 * math.sin(0.17 * i)]
+        rel = [obj[k] - observer[k] for k in range(3)]
+        norm = math.sqrt(sum(value * value for value in rel))
+        ra, dec = ra_dec_from_ecliptic_unit([value / norm for value in rel])
+        rows.append(
+            f"{jd:.6f},{ra:.10f},{dec:.10f},{observer[0]:.12e},{observer[1]:.12e},{observer[2]:.12e},0,0,0,0.2,{500 + (i % 2)},GaiaDR3,obs{i},fixture_topocentric"
+        )
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    dummy_neo = SimpleNamespace(physical=neo.PhysicalParameters())
+    fitted, diagnostics = neo._fit_pre_cutoff_astrometric_state(
+        csv_path,
+        cutoff_jd,
+        6,
+        dummy_neo,
+        None,
+        {},
+        "barycentric",
+        (1.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        "RK4",
+        1.0e-10,
+        1.0e-12,
+        False,
+        False,
+    )
+    assert fitted[:3].tolist() == pytest.approx(state[:3], abs=5e-3)
+    assert diagnostics["astrometry_fit_model"] == "staged_robust_nbody_topocentric_angular_od_with_light_time_aberration_and_holdout_covariance_calibration"
+    assert diagnostics["astrometry_fit_initial_guess_source"] == "observation_only_range_grid_multistart"
+    assert diagnostics["astrometry_uses_horizons_seed"] is False
+    assert diagnostics["astrometry_fit_force_model"] == "same_nbody_force_model_as_forecast"
+    assert diagnostics["astrometry_fit_solver"] == "staged_scipy_least_squares_differential_correction"
+    assert diagnostics["astrometry_fit_stage_count"] >= 3
+    assert diagnostics["astrometry_light_time_model"] == "iterative_first_order_retarded_position"
+    assert diagnostics["astrometry_aberration_model"] == "first_order_observer_velocity_transverse_aberration"
+    assert diagnostics["astrometry_fit_rms_arcsec"] < 2.0e-2
+    assert len(diagnostics["astrometry_state_covariance_matrix"]) == 6
+
+
+def test_tier_c_astrometry_fit_keeps_far_range_branch(tmp_path: Path) -> None:
+    cutoff_jd = 2460000.5
+    state = [2.8, -0.7, 0.35, -1.2e-3, 8.0e-4, -2.0e-4]
+    c_au_d = neo.C_M_S * neo.SECONDS_PER_DAY / neo.AU_M
+
+    def ra_dec_from_ecliptic_unit(ecl: list[float]) -> tuple[float, float]:
+        ce = math.cos(neo.J2000_OBLIQUITY_RAD)
+        se = math.sin(neo.J2000_OBLIQUITY_RAD)
+        equatorial = [ecl[0], ce * ecl[1] - se * ecl[2], se * ecl[1] + ce * ecl[2]]
+        return math.degrees(math.atan2(equatorial[1], equatorial[0])) % 360.0, math.degrees(math.asin(equatorial[2]))
+
+    csv_path = tmp_path / "far_astrometry.csv"
+    rows = [
+        "jd_tdb,ra_deg,dec_deg,observer_x_au,observer_y_au,observer_z_au,observer_vx_au_d,observer_vy_au_d,observer_vz_au_d,sigma_arcsec,stn,astcat,obsid,observer_geometry",
+    ]
+    for i in range(14):
+        jd = cutoff_jd - 65 + 5 * i
+        dt = jd - cutoff_jd
+        observer = [
+            0.18 * math.cos(0.19 * i),
+            0.16 * math.sin(0.23 * i),
+            0.04 * math.sin(0.11 * i),
+        ]
+        receive_pos = [state[k] + state[k + 3] * dt for k in range(3)]
+        emit_pos = receive_pos[:]
+        for _ in range(3):
+            rel_iter = [emit_pos[k] - observer[k] for k in range(3)]
+            light_time_days = math.sqrt(sum(value * value for value in rel_iter)) / c_au_d
+            emit_pos = [receive_pos[k] - state[k + 3] * light_time_days for k in range(3)]
+        rel = [emit_pos[k] - observer[k] for k in range(3)]
+        norm = math.sqrt(sum(value * value for value in rel))
+        ra, dec = ra_dec_from_ecliptic_unit([value / norm for value in rel])
+        rows.append(
+            f"{jd:.6f},{ra:.10f},{dec:.10f},{observer[0]:.12e},{observer[1]:.12e},{observer[2]:.12e},0,0,0,0.2,{600 + (i % 3)},GaiaDR3,far{i},fixture_topocentric"
+        )
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    dummy_neo = SimpleNamespace(physical=neo.PhysicalParameters())
+    fitted, diagnostics = neo._fit_pre_cutoff_astrometric_state(
+        csv_path,
+        cutoff_jd,
+        8,
+        dummy_neo,
+        None,
+        {},
+        "barycentric",
+        (1.0, 0.0, 0.0),
+        4.0,
+        0.0,
+        0.0,
+        "RK4",
+        1.0e-9,
+        1.0e-11,
+        False,
+        False,
+        max_seed_candidates=16,
+        fit_max_nfev=300,
+        holdout_observations=2,
+    )
+    assert fitted[:3].tolist() == pytest.approx(state[:3], abs=8e-3)
+    assert diagnostics["astrometry_fit_rms_arcsec"] < 3.0e-2
+    selected_ranges = diagnostics["astrometry_shooting_seed_selected_ranges_au"]
+    assert any(max(pair) >= 2.5 for pair in selected_ranges)
+
+
+def test_tier_c_od_covariance_forecast_table_validates(tmp_path: Path) -> None:
+    dummy_neo = SimpleNamespace(physical=neo.PhysicalParameters())
+    jd = [100.0, 101.0, 102.0, 103.0]
+    earth = [[0.0, 0.0, 0.0] for _ in jd]
+    state = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    covariance = [[0.0 for _ in range(6)] for _ in range(6)]
+    covariance[0][0] = 1.0e-12
+    covariance[1][1] = 1.0e-12
+    covariance[2][2] = 1.0e-12
+    diagnostics: dict[str, object] = {}
+    paths = neo._write_od_covariance_forecast(
+        tmp_path,
+        dummy_neo,
+        None,
+        jd,
+        state,
+        covariance,
+        earth,
+        [1.0 for _ in jd],
+        {
+            "calendar": [f"A.D. 2000-Jan-{i + 1:02d} 00:00:00.0000" for i in range(len(jd))],
+            "forecast_validation_mask": [False, True, True, True],
+        },
+        {},
+        "barycentric",
+        (1.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        "DOP853",
+        1.0e-10,
+        1.0e-12,
+        False,
+        False,
+        [],
+        13,
+        diagnostics,
+    )
+    assert diagnostics["od_covariance_forecast_status"] == "ok"
+    assert len(paths) == 1
+    neo.validate_csv_table(Path(paths[0]))
 
 
 def test_sensitivity_summary_writes_existing_bundle_report(tmp_path: Path) -> None:
@@ -261,7 +431,11 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
                 "independent_holdout_min_lead_days": 10.0,
                 "tier_c_min_astrometry_observations": 6,
                 "tier_c_min_astrometry_arc_days": 1.0,
+                "tier_c_min_astrometry_stations": 2,
                 "tier_c_astrometry_fit_rms_arcsec_max": 2.0,
+                "tier_c_min_holdout_observations": 2,
+                "tier_c_required_observer_geometry_model": "fixture_topocentric",
+                "tier_c_od_covariance_width90_km_max": 1000.0,
             }
         ),
         encoding="utf-8",
@@ -293,8 +467,23 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "forecast_origin_leq_cutoff": True,
             "astrometry_observation_count": 8,
             "astrometry_fit_retained_count": 8,
+            "astrometry_fit_holdout_count": 2,
+            "astrometry_station_count": 2,
             "astrometry_arc_days": 2.0,
             "astrometry_fit_rms_arcsec": 0.5,
+            "astrometry_fit_holdout_rms_arcsec": 0.5,
+            "astrometry_preforecast_gate_status": "accepted",
+            "tier_c_forecast_trust_status": "accepted",
+            "tier_c_forecast_rmse_gate_status": "accepted",
+            "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
+            "astrometry_uses_horizons_seed": False,
+            "astrometry_observer_geometry_models": ["fixture_topocentric"],
+            "astrometry_covariance_calibration_status": "heldout_residual_inflated",
+            "od_covariance_forecast_status": "ok",
+            "od_covariance_width90_km_median_validation": 10.0,
+            "sensitivity_sweep_count": 2,
+            "sensitivity_rmse_relative_drift": 0.01,
+            "sensitivity_cad_anchor_rmse_relative_drift": 0.01,
         },
     }.items():
         bundle = tmp_path / name
@@ -323,6 +512,35 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
     checks = {check["check"] for check in threshold_report["checks"]}
     assert "tier_b_initial_state_source" in checks
     assert "tier_c_astrometry_fit_rms_arcsec" in checks
+
+
+def test_benchmark_runtime_guard_writes_failure_report(tmp_path: Path) -> None:
+    row = {
+        "target_label": "apophis",
+        "target": "99942",
+        "profile": "tier_c_astrometry_holdout_730d",
+        "prediction_mode": "tier_c_astrometry_pre_cutoff_forecast",
+        "forecast_tier": "C",
+        "state_refresh_days": 0.0,
+        "validation_holdout_days": 730.0,
+        "output_dir": str(tmp_path / "apophis" / "tier_c_astrometry_holdout_730d"),
+        "command": [sys.executable, "-c", "import time; time.sleep(99)"],
+    }
+    report_path = bench.write_runtime_failure_report(
+        row,
+        failure_kind="timeout",
+        message="fixture timeout",
+        returncode=None,
+        elapsed_seconds=1.25,
+        timeout_seconds=1,
+    )
+    assert report_path.exists()
+    rows = bench.collect_report_rows(tmp_path, [report_path.parent])
+    checks, passed = bench.evaluate_thresholds(rows, bench.BenchmarkThresholds(), allow_partial=True)
+    failed = {check["check"] for check in checks if check["passed"] is False}
+    assert passed is False
+    assert "benchmark_runtime_status" in failed
+    assert "tier_c_preforecast_gate_status" in failed
 
 
 def test_benchmark_tier_b_rejects_future_origin_leak(tmp_path: Path) -> None:
@@ -375,7 +593,11 @@ def test_benchmark_manifest_adds_tier_c_when_astrometry_exists(tmp_path: Path) -
     script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
     astrometry_root = tmp_path / "astrometry"
     astrometry_root.mkdir()
-    (astrometry_root / "apophis.csv").write_text("placeholder\n", encoding="utf-8")
+    (astrometry_root / "apophis.csv").write_text(
+        "date_tdb,ra_deg,dec_deg,observer_x_au,observer_y_au,observer_z_au\n"
+        "2025-12-15T00:00:00Z,1,2,0,0,0\n",
+        encoding="utf-8",
+    )
     subprocess.run(
         [
             sys.executable,
@@ -394,3 +616,6 @@ def test_benchmark_manifest_adds_tier_c_when_astrometry_exists(tmp_path: Path) -
     assert len(tier_c_rows) == 1
     assert tier_c_rows[0]["target_label"] == "apophis"
     assert tier_c_rows[0]["astrometry_csv"].endswith("apophis.csv")
+    assert tier_c_rows[0]["date_min"] == "2025-06-15"
+    command = tier_c_rows[0]["command"]
+    assert command[command.index("--astrometry-start-date") + 1] == "2025-06-18"

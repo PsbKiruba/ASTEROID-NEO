@@ -72,6 +72,81 @@ def _site_vector_gcrs_au(obscode: dict[str, Any], jd_tdb: float) -> tuple[float,
     return float(ecliptic[0]), float(ecliptic[1]), float(ecliptic[2])
 
 
+def _site_state_gcrs_au_d(obscode: dict[str, Any], jd_tdb: float) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    dt_days = 60.0 / neo.SECONDS_PER_DAY
+    pos = _site_vector_gcrs_au(obscode, jd_tdb)
+    pos_minus = _site_vector_gcrs_au(obscode, jd_tdb - dt_days)
+    pos_plus = _site_vector_gcrs_au(obscode, jd_tdb + dt_days)
+    vel = tuple((pos_plus[i] - pos_minus[i]) / (2.0 * dt_days) for i in range(3))
+    return pos, (float(vel[0]), float(vel[1]), float(vel[2]))
+
+
+def _load_spice_kernels(kernels: list[Path]) -> Any:
+    if not kernels:
+        raise RuntimeError("--observer-geometry spice requires at least one --spice-kernel")
+    try:
+        import spiceypy as spice  # type: ignore
+    except Exception as exc:
+        raise RuntimeError("SPICE observer geometry requires spiceypy; install requirements.txt") from exc
+    for kernel in kernels:
+        kernel_path = kernel.expanduser()
+        if not kernel_path.exists():
+            raise RuntimeError(f"SPICE kernel not found: {kernel_path}")
+        spice.furnsh(str(kernel_path))
+    return spice
+
+
+def _site_state_spice_au_d(
+    spice: Any,
+    obscode: dict[str, Any],
+    jd_tdb: float,
+    dynamics_frame: str,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    lon = math.radians(float(obscode["longitude"]))
+    rho_cosphi = float(obscode["rhocosphi"])
+    rho_sinphi = float(obscode["rhosinphi"])
+    site_fixed_km = [
+        rho_cosphi * math.cos(lon) * 6378.137,
+        rho_cosphi * math.sin(lon) * 6378.137,
+        rho_sinphi * 6378.137,
+    ]
+    et = (float(jd_tdb) - 2451545.0) * neo.SECONDS_PER_DAY
+    center = "SSB" if dynamics_frame == "barycentric" else "SUN"
+
+    def site_j2000(et_value: float) -> list[float]:
+        rot = spice.pxform("ITRF93", "J2000", et_value)
+        return list(rot @ site_fixed_km)
+
+    earth_state, _ = spice.spkezr("EARTH", et, "J2000", "NONE", center)
+    delta = 60.0
+    site_pos = site_j2000(et)
+    site_minus = site_j2000(et - delta)
+    site_plus = site_j2000(et + delta)
+    site_vel = [(site_plus[i] - site_minus[i]) / (2.0 * delta) for i in range(3)]
+    pos_eq_au = [(float(earth_state[i]) + site_pos[i]) / neo.AU_KM for i in range(3)]
+    vel_eq_au_d = [
+        (float(earth_state[3 + i]) + site_vel[i]) * neo.SECONDS_PER_DAY / neo.AU_KM
+        for i in range(3)
+    ]
+    pos_ecl = neo._equatorial_to_ecliptic(pos_eq_au)
+    vel_ecl = neo._equatorial_to_ecliptic(vel_eq_au_d)
+    return (
+        (float(pos_ecl[0]), float(pos_ecl[1]), float(pos_ecl[2])),
+        (float(vel_ecl[0]), float(vel_ecl[1]), float(vel_ecl[2])),
+    )
+
+
+def _optional_float(row: dict[str, Any], key: str) -> float | None:
+    value = row.get(key)
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _fetch_observations(designation: str) -> list[dict[str, Any]]:
     response = _get_json(
         MPC_OBSERVATIONS_API,
@@ -132,6 +207,8 @@ def build_tier_c_csv(
     dynamics_frame: str,
     max_observations: int,
     horizons_step: str,
+    observer_geometry: str,
+    spice_kernels: list[Path],
 ) -> dict[str, Any]:
     cutoff_jd = neo._iso_date_to_jd(cutoff_date)
     rows = _selected_observations(_fetch_observations(designation), cutoff_jd, max_observations)
@@ -141,22 +218,40 @@ def build_tier_c_csv(
     jd_values = [float(row["_jd_tdb"]) for row in rows]
     date_min = neo._jd_to_iso_date(min(jd_values) - 2.0)
     date_max = neo._jd_to_iso_date(max(jd_values) + 2.0)
-    center = "500@0" if dynamics_frame == "barycentric" else "500@10"
-    earth = neo.fetch_horizons_vectors("399", center, date_min, date_max, horizons_step)
-    earth_state = neo._interp_state_on_grid(earth, jd_values)
+    earth = None
+    earth_state = None
+    spice = None
+    if observer_geometry == "spice":
+        spice = _load_spice_kernels(spice_kernels)
+    else:
+        center = "500@0" if dynamics_frame == "barycentric" else "500@10"
+        earth = neo.fetch_horizons_vectors("399", center, date_min, date_max, horizons_step)
+        earth_state = neo._interp_state_on_grid(earth, jd_values)
 
     cache: dict[str, dict[str, Any]] = {}
     out_rows: list[dict[str, Any]] = []
     skipped_codes: set[str] = set()
-    for row, earth_row in zip(rows, earth_state):
+    for index, row in enumerate(rows):
         code = str(row["stn"])
         obscode = _fetch_obscode(code, cache)
         if obscode is None or str(obscode.get("observations_type", "optical")).lower() == "roving":
             skipped_codes.add(code)
             continue
-        site = _site_vector_gcrs_au(obscode, float(row["_jd_tdb"]))
-        observer = [float(earth_row[i]) + site[i] for i in range(3)]
-        sigma = float(row.get("rmsra") or row.get("rmsdec") or row.get("precra") or row.get("precdec") or 1.0)
+        if observer_geometry == "spice":
+            site_source = "spice_itrf93_to_j2000_ecliptic"
+            observer, observer_velocity = _site_state_spice_au_d(spice, obscode, float(row["_jd_tdb"]), dynamics_frame)
+        else:
+            site_source = "astropy_itrs_to_gcrs_j2000_ecliptic"
+            assert earth_state is not None
+            earth_row = earth_state[index]
+            site, site_velocity = _site_state_gcrs_au_d(obscode, float(row["_jd_tdb"]))
+            observer = [float(earth_row[i]) + site[i] for i in range(3)]
+            observer_velocity = [float(earth_row[3 + i]) + site_velocity[i] for i in range(3)]
+        rms_ra = _optional_float(row, "rmsra")
+        rms_dec = _optional_float(row, "rmsdec")
+        prec_ra = _optional_float(row, "precra")
+        prec_dec = _optional_float(row, "precdec")
+        sigma = max([value for value in [rms_ra, rms_dec, prec_ra, prec_dec, 1.0] if value is not None])
         out_rows.append(
             {
                 "jd_tdb": f"{float(row['_jd_tdb']):.9f}",
@@ -166,11 +261,23 @@ def build_tier_c_csv(
                 "observer_x_au": f"{observer[0]:.15e}",
                 "observer_y_au": f"{observer[1]:.15e}",
                 "observer_z_au": f"{observer[2]:.15e}",
+                "observer_vx_au_d": f"{observer_velocity[0]:.15e}",
+                "observer_vy_au_d": f"{observer_velocity[1]:.15e}",
+                "observer_vz_au_d": f"{observer_velocity[2]:.15e}",
                 "sigma_arcsec": f"{max(sigma, 0.05):.6g}",
+                "rms_ra_arcsec": "" if rms_ra is None else f"{rms_ra:.6g}",
+                "rms_dec_arcsec": "" if rms_dec is None else f"{rms_dec:.6g}",
+                "precision_ra_arcsec": "" if prec_ra is None else f"{prec_ra:.6g}",
+                "precision_dec_arcsec": "" if prec_dec is None else f"{prec_dec:.6g}",
                 "stn": code,
                 "obsid": row.get("obsid") or "",
                 "astcat": row.get("astcat") or "",
-                "source": "IAU MPC Observations API + MPC Observatory Codes API + JPL Horizons Earth vector",
+                "observer_geometry": site_source,
+                "source": (
+                    "IAU MPC Observations API + MPC Observatory Codes API + user SPICE kernels"
+                    if observer_geometry == "spice"
+                    else "IAU MPC Observations API + MPC Observatory Codes API + JPL Horizons Earth vector"
+                ),
             }
         )
     if not out_rows:
@@ -191,7 +298,9 @@ def build_tier_c_csv(
         "written_observations": len(out_rows),
         "observatory_codes": sorted(cache),
         "skipped_observatory_codes": sorted(skipped_codes),
-        "source_urls": [MPC_OBSERVATIONS_API, MPC_OBSCODES_API, earth.source.url],
+        "observer_geometry": observer_geometry,
+        "spice_kernels": [str(path) for path in spice_kernels],
+        "source_urls": [MPC_OBSERVATIONS_API, MPC_OBSCODES_API] + ([] if earth is None else [earth.source.url]),
     }
 
 
@@ -203,6 +312,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--dynamics-frame", choices=["barycentric", "heliocentric"], default="barycentric")
     parser.add_argument("--max-observations", type=int, default=256, help="Use the latest N pre-cutoff observations; 0 means all.")
     parser.add_argument("--horizons-step", default="1d", help="Earth-vector cadence used for observer state interpolation.")
+    parser.add_argument("--observer-geometry", choices=["astropy", "spice"], default="astropy", help="Observer-position engine for output vectors.")
+    parser.add_argument("--spice-kernel", action="append", type=Path, default=[], help="SPICE kernel to load when --observer-geometry spice is selected. Repeat for SPK/PCK/LSK/FK kernels.")
     return parser.parse_args(argv)
 
 
@@ -215,6 +326,8 @@ def main(argv: list[str] | None = None) -> int:
         args.dynamics_frame,
         args.max_observations,
         args.horizons_step,
+        args.observer_geometry,
+        args.spice_kernel,
     )
     print(json.dumps(summary, indent=2))
     return 0

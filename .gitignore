@@ -6,6 +6,7 @@ venv/
 env/
 .ipynb_checkpoints/
 .api_cache/
+data/spice_kernels/
 outputs/
 publication_plots/
 *.log

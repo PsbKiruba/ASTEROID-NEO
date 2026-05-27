@@ -10,6 +10,7 @@ import json
 import math
 import sys
 import textwrap
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -183,6 +184,17 @@ TABLE_SCHEMAS: dict[str, set[str]] = {
         "gi_oi_cascade_width90_km",
         "clone_count",
     },
+    "table_tier_c_od_covariance_forecast.csv": {
+        "jd_tdb",
+        "calendar_tdb",
+        "forecast_validation_sample",
+        "nominal_integrated_distance_km",
+        "od_covariance_p05_km",
+        "od_covariance_p50_km",
+        "od_covariance_p95_km",
+        "od_covariance_width90_km",
+        "sigma_point_count",
+    },
     "table_dynamical_integrator_timeseries.csv": {
         "jd_tdb",
         "calendar_tdb",
@@ -289,6 +301,13 @@ def validate_report_dict(report: dict[str, Any]) -> None:
                 raise SchemaValidationError("Tier B/C reports must expose exactly one asteroid state row to the integrator")
             if not bool(diagnostics.get("forecast_origin_leq_cutoff")):
                 raise SchemaValidationError("Tier B/C forecast origin must not be after the declared cutoff")
+        if tier == "C":
+            if diagnostics.get("initial_state_source") != "pre_cutoff_astrometry_fit":
+                raise SchemaValidationError("Tier C reports must start from a pre-cutoff astrometry fit")
+            if diagnostics.get("astrometry_uses_horizons_seed") is not False:
+                raise SchemaValidationError("Tier C reports must not use a Horizons asteroid state as an OD seed")
+            if diagnostics.get("astrometry_fit_initial_guess_source") != "observation_only_range_grid_multistart":
+                raise SchemaValidationError("Tier C reports must use the observation-only OD seed initializer")
         if tier == "A" and diagnostics.get("trust_claim") != "not forecast evidence":
             raise SchemaValidationError("Tier A reports must be marked as not forecast evidence")
 
@@ -534,9 +553,21 @@ class MLSurrogateReport:
     caveats: list[str]
 
 
-def _http_json(url: str, params: dict[str, Any], timeout: float = 30.0) -> tuple[dict[str, Any], str]:
+def _query_url(url: str, params: dict[str, Any]) -> str:
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
-    full_url = f"{url}?{query}"
+    return f"{url}?{query}"
+
+
+def _http_json(url: str, params: dict[str, Any], timeout: float = 90.0, attempts: int = 5) -> tuple[dict[str, Any], str]:
+    full_url = _query_url(url, params)
+    cache_dir = Path("outputs") / "jpl_http_cache"
+    cache_key = hashlib.sha256(full_url.encode("utf-8")).hexdigest()
+    cache_path = cache_dir / f"{cache_key}.json"
+    if cache_path.exists():
+        try:
+            return json.loads(cache_path.read_text(encoding="utf-8")), full_url
+        except (OSError, json.JSONDecodeError):
+            pass
     request = urllib.request.Request(
         full_url,
         headers={
@@ -544,14 +575,42 @@ def _http_json(url: str, params: dict[str, Any], timeout: float = 30.0) -> tuple
             "Accept": "application/json",
         },
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response), full_url
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise SourceError(f"{full_url} returned HTTP {exc.code}: {body[:500]}") from exc
-    except Exception as exc:
-        raise SourceError(f"failed to retrieve {full_url}: {exc}") from exc
+    retry_statuses = {429, 500, 502, 503, 504}
+    last_error: str | None = None
+    attempts = max(1, int(attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.load(response)
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_path = cache_path.with_suffix(".tmp")
+                    tmp_path.write_text(json.dumps(data), encoding="utf-8")
+                    tmp_path.replace(cache_path)
+                except OSError:
+                    pass
+                return data, full_url
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            last_error = f"{full_url} returned HTTP {exc.code}: {body[:500]}"
+            if exc.code not in retry_statuses or attempt >= attempts:
+                raise SourceError(last_error) from exc
+        except urllib.error.URLError as exc:
+            last_error = f"failed to retrieve {full_url}: {exc}"
+            if attempt >= attempts:
+                raise SourceError(last_error) from exc
+        except TimeoutError as exc:
+            last_error = f"failed to retrieve {full_url}: read timed out"
+            if attempt >= attempts:
+                raise SourceError(last_error) from exc
+        except OSError as exc:
+            last_error = f"failed to retrieve {full_url}: {exc}"
+            if "timed out" not in str(exc).lower() or attempt >= attempts:
+                raise SourceError(last_error) from exc
+        except Exception as exc:
+            raise SourceError(f"failed to retrieve {full_url}: {exc}") from exc
+        time.sleep(min(2.0 * attempt * attempt, 30.0))
+    raise SourceError(last_error or f"failed to retrieve {full_url}")
 
 
 def _to_float(value: Any, default: float | None = None) -> float | None:
@@ -596,20 +655,31 @@ def fetch_cad(
     date_min: str,
     date_max: str,
     dist_max: str,
+    *,
+    allow_failure: bool = False,
 ) -> tuple[dict[str, Any], SourceRecord]:
-    data, url = _http_json(
-        CAD_API,
-        {
-            "des": target,
-            "date-min": date_min,
-            "date-max": date_max,
-            "dist-max": dist_max,
-            "body": "Earth",
-            "sort": "date",
-            "diameter": "true",
-            "fullname": "true",
-        },
-    )
+    params = {
+        "des": target,
+        "date-min": date_min,
+        "date-max": date_max,
+        "dist-max": dist_max,
+        "body": "Earth",
+        "sort": "date",
+        "diameter": "true",
+        "fullname": "true",
+    }
+    try:
+        timeout_seconds = 20.0 if allow_failure else 90.0
+        attempts = 2 if allow_failure else 5
+        data, url = _http_json(CAD_API, params, timeout=timeout_seconds, attempts=attempts)
+    except SourceError as exc:
+        if not allow_failure:
+            raise
+        url = _query_url(CAD_API, params)
+        return (
+            {"fields": [], "data": [], "error": str(exc)},
+            SourceRecord("JPL SBDB Close Approach Data API (unavailable)", url, None, str(exc)),
+        )
     sig = data.get("signature", {})
     return data, SourceRecord("JPL SBDB Close Approach Data API", url, sig.get("version"), sig.get("source"))
 
@@ -895,7 +965,7 @@ def parse_sentry(sentry: dict[str, Any]) -> SentryStatus:
 
 def load_neo(target: str, date_min: str, date_max: str, dist_max: str) -> NEOObject:
     sbdb, sbdb_source = fetch_sbdb(target)
-    cad, cad_source = fetch_cad(target, date_min, date_max, dist_max)
+    cad, cad_source = fetch_cad(target, date_min, date_max, dist_max, allow_failure=True)
     sentry, sentry_source = fetch_sentry(target)
     elements, physical, obj, covariance = parse_sbdb(sbdb)
     orbit_class = obj.get("orbit_class") or {}
@@ -3606,7 +3676,66 @@ def _interp_vector(jd_grid: Any, values: Any, jd_value: float) -> Any:
 
     jd = np.asarray(jd_grid, dtype=float)
     arr = np.asarray(values, dtype=float)
-    return np.asarray([np.interp(float(jd_value), jd, arr[:, dim]) for dim in range(arr.shape[1])], dtype=float)
+    x = float(jd_value)
+    if len(jd) == 0:
+        return np.zeros(arr.shape[1] if arr.ndim == 2 else 3, dtype=float)
+    if len(jd) == 1 or x <= float(jd[0]):
+        return np.asarray(arr[0], dtype=float)
+    if x >= float(jd[-1]):
+        return np.asarray(arr[-1], dtype=float)
+    idx = int(np.searchsorted(jd, x, side="right") - 1)
+    idx = max(0, min(idx, len(jd) - 2))
+    span = float(jd[idx + 1] - jd[idx])
+    if abs(span) <= 1.0e-300:
+        return np.asarray(arr[idx], dtype=float)
+    frac = (x - float(jd[idx])) / span
+    return np.asarray(arr[idx] + frac * (arr[idx + 1] - arr[idx]), dtype=float)
+
+
+def _make_vector_interpolator(jd_grid: Any, values: Any) -> Any:
+    import numpy as np
+
+    jd = np.asarray(jd_grid, dtype=float)
+    arr = np.asarray(values, dtype=float)
+    n = int(len(jd))
+    if n == 0:
+        width = arr.shape[1] if arr.ndim == 2 else 3
+
+        def empty_interp(_: float) -> Any:
+            return np.zeros(width, dtype=float)
+
+        return empty_interp
+    if n == 1:
+
+        def single_interp(_: float) -> Any:
+            return np.asarray(arr[0], dtype=float)
+
+        return single_interp
+
+    last_idx = 0
+
+    def interp(jd_value: float) -> Any:
+        nonlocal last_idx
+        x = float(jd_value)
+        if x <= float(jd[0]):
+            last_idx = 0
+            return np.asarray(arr[0], dtype=float)
+        if x >= float(jd[-1]):
+            last_idx = n - 2
+            return np.asarray(arr[-1], dtype=float)
+        if x < float(jd[last_idx]):
+            while last_idx > 0 and x < float(jd[last_idx]):
+                last_idx -= 1
+        else:
+            while last_idx < n - 2 and x > float(jd[last_idx + 1]):
+                last_idx += 1
+        span = float(jd[last_idx + 1] - jd[last_idx])
+        if abs(span) <= 1.0e-300:
+            return np.asarray(arr[last_idx], dtype=float)
+        frac = (x - float(jd[last_idx])) / span
+        return np.asarray(arr[last_idx] + frac * (arr[last_idx + 1] - arr[last_idx]), dtype=float)
+
+    return interp
 
 
 def _interp_state_on_grid(source: HorizonsVectors, jd_grid: Any) -> Any:
@@ -3643,7 +3772,6 @@ def _cascade_acceleration_au_d2(
 
     r = np.asarray(r_au, dtype=float)
     v = np.asarray(v_au_d, dtype=float)
-    direction = _cascade_direction(r, v, weights)
     sourced_scale = math.hypot(
         neo.physical.non_grav_a1_au_d2 or 0.0,
         neo.physical.non_grav_a2_au_d2 or 0.0,
@@ -3651,6 +3779,7 @@ def _cascade_acceleration_au_d2(
     scale = float(cascade_accel_au_d2) if cascade_accel_au_d2 is not None else sourced_scale
     if not math.isfinite(scale) or scale <= 0.0:
         return np.zeros(3, dtype=float)
+    direction = _cascade_direction(r, v, weights)
 
     v_m_s = float(np.linalg.norm(v)) * AU_M / SECONDS_PER_DAY
     r_m = max(float(np.linalg.norm(r)) * AU_M, 1e-300)
@@ -3829,16 +3958,87 @@ def _equatorial_to_ecliptic(vector: Iterable[float]) -> list[float]:
     return [x, ce * y + se * z, -se * y + ce * z]
 
 
-def _read_pre_cutoff_astrometry(path: Path, cutoff_jd: float, min_observations: int) -> dict[str, Any]:
+def _safe_optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _astrometric_catalog_floor_arcsec(astcat: str, obs_jd: float) -> float:
+    catalog = str(astcat or "").strip().lower()
+    if "gaia" in catalog or catalog.startswith(("gdr", "dr2", "dr3")):
+        floor = 0.10
+    elif any(token in catalog for token in ("ps1", "panstarrs", "pan-starrs", "atlas")):
+        floor = 0.20
+    elif any(token in catalog for token in ("ucac", "2mass", "sdss")):
+        floor = 0.35
+    elif any(token in catalog for token in ("usno", "gsc", "nomad")):
+        floor = 0.80
+    else:
+        floor = 0.50
+    if obs_jd < 2451545.0:
+        floor = max(floor, 1.0)
+    if obs_jd < 2440000.5:
+        floor = max(floor, 2.0)
+    return floor
+
+
+def _mpc_style_sigma_arcsec(row: dict[str, Any], obs_jd: float) -> tuple[float, str]:
+    """Return a conservative ADES/MPC-style scalar angular sigma.
+
+    The preferred inputs are per-observation ADES RMS fields. When only archival
+    precision or a legacy scalar sigma is available, catalog/date floors prevent
+    unrealistically tiny weights from dominating the fit.
+    """
+    candidates: list[tuple[str, float]] = []
+    for key in ("rms_ra_arcsec", "rms_dec_arcsec", "rmsra", "rmsdec", "sigma_arcsec"):
+        value = _safe_optional_float(row.get(key))
+        if value is not None and value > 0.0:
+            candidates.append((key, value))
+    for key in ("precision_ra_arcsec", "precision_dec_arcsec", "precra", "precdec"):
+        value = _safe_optional_float(row.get(key))
+        if value is not None and value > 0.0:
+            candidates.append((key, value))
+    reported = max((value for _, value in candidates), default=1.0)
+    floor = _astrometric_catalog_floor_arcsec(str(row.get("astcat") or row.get("catalog") or ""), obs_jd)
+    sigma = max(float(reported), floor, 0.05)
+    source = "reported:" + ",".join(name for name, _ in candidates) if candidates else "fallback:catalog_date_floor"
+    if sigma == floor and candidates:
+        source += "+catalog_date_floor"
+    return sigma, source
+
+
+def _read_pre_cutoff_astrometry(
+    path: Path,
+    cutoff_jd: float,
+    min_observations: int,
+    start_jd: float | None = None,
+) -> dict[str, Any]:
     import numpy as np
 
     path = Path(path).expanduser()
     if not path.exists():
         raise SourceError(f"Tier C requires an astrometry CSV; not found: {path}")
     jd: list[float] = []
+    ra_deg: list[float] = []
+    dec_deg: list[float] = []
     los: list[list[float]] = []
     observer: list[list[float]] = []
+    observer_velocity: list[list[float]] = []
+    observer_velocity_complete = True
     sigma_arcsec: list[float] = []
+    sigma_source: list[str] = []
+    station: list[str] = []
+    obsid: list[str] = []
+    astcat: list[str] = []
+    observer_geometry: list[str] = []
     with path.open(newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh)
         fieldnames = set(reader.fieldnames or [])
@@ -3853,8 +4053,15 @@ def _read_pre_cutoff_astrometry(path: Path, cutoff_jd: float, min_observations: 
                 obs_jd = float(row["jd_tdb"]) if row.get("jd_tdb") else _iso_date_to_jd(str(row["date_tdb"]))
                 if obs_jd > cutoff_jd:
                     continue
+                if start_jd is not None and obs_jd < float(start_jd):
+                    continue
+                ra = float(row["ra_deg"])
+                dec = float(row["dec_deg"])
+                sigma, weight_source = _mpc_style_sigma_arcsec(row, obs_jd)
                 jd.append(obs_jd)
-                los.append(_los_unit_from_ra_dec(float(row["ra_deg"]), float(row["dec_deg"])))
+                ra_deg.append(ra)
+                dec_deg.append(dec)
+                los.append(_los_unit_from_ra_dec(ra, dec))
                 observer.append(
                     [
                         float(row["observer_x_au"]),
@@ -3862,7 +4069,25 @@ def _read_pre_cutoff_astrometry(path: Path, cutoff_jd: float, min_observations: 
                         float(row["observer_z_au"]),
                     ]
                 )
-                sigma_arcsec.append(float(row.get("sigma_arcsec") or 1.0))
+                if {"observer_vx_au_d", "observer_vy_au_d", "observer_vz_au_d"}.issubset(fieldnames):
+                    try:
+                        observer_velocity.append(
+                            [
+                                float(row["observer_vx_au_d"]),
+                                float(row["observer_vy_au_d"]),
+                                float(row["observer_vz_au_d"]),
+                            ]
+                        )
+                    except (TypeError, ValueError):
+                        observer_velocity_complete = False
+                else:
+                    observer_velocity_complete = False
+                sigma_arcsec.append(sigma)
+                sigma_source.append(weight_source)
+                station.append(str(row.get("stn") or row.get("station") or ""))
+                obsid.append(str(row.get("obsid") or row.get("obs_id") or ""))
+                astcat.append(str(row.get("astcat") or row.get("catalog") or ""))
+                observer_geometry.append(str(row.get("observer_geometry") or "precomputed"))
             except (TypeError, ValueError) as exc:
                 raise SourceError(f"bad astrometry row in {path}: {row}") from exc
     if len(jd) < int(min_observations):
@@ -3870,88 +4095,914 @@ def _read_pre_cutoff_astrometry(path: Path, cutoff_jd: float, min_observations: 
             f"Tier C needs at least {int(min_observations)} pre-cutoff astrometry rows; got {len(jd)}"
         )
     order = np.argsort(np.asarray(jd, dtype=float))
+    jd_arr = np.asarray(jd, dtype=float)[order]
+    observer_arr = np.asarray(observer, dtype=float)[order]
+    if observer_velocity_complete and len(observer_velocity) == len(jd):
+        observer_velocity_arr = np.asarray(observer_velocity, dtype=float)[order]
+        observer_velocity_source = "csv_observer_velocity"
+    elif len(jd_arr) >= 2:
+        observer_velocity_arr = np.gradient(observer_arr, jd_arr, axis=0, edge_order=1)
+        observer_velocity_source = "finite_difference_observer_positions"
+    else:
+        observer_velocity_arr = np.zeros_like(observer_arr)
+        observer_velocity_source = "zero_single_observation_fallback"
     return {
         "path": str(path),
-        "jd": np.asarray(jd, dtype=float)[order],
+        "jd": jd_arr,
+        "ra_deg": np.asarray(ra_deg, dtype=float)[order],
+        "dec_deg": np.asarray(dec_deg, dtype=float)[order],
         "los": np.asarray(los, dtype=float)[order],
-        "observer": np.asarray(observer, dtype=float)[order],
+        "observer": observer_arr,
+        "observer_velocity": observer_velocity_arr,
+        "observer_velocity_source": observer_velocity_source,
         "sigma_arcsec": np.asarray(sigma_arcsec, dtype=float)[order],
+        "sigma_source": np.asarray(sigma_source, dtype=object)[order],
+        "station": np.asarray(station, dtype=object)[order],
+        "obsid": np.asarray(obsid, dtype=object)[order],
+        "astcat": np.asarray(astcat, dtype=object)[order],
+        "observer_geometry": np.asarray(observer_geometry, dtype=object)[order],
     }
+
+
+def _topocentric_unit_vectors(positions_au: Any, observers_au: Any) -> Any:
+    import numpy as np
+
+    rel = np.asarray(positions_au, dtype=float) - np.asarray(observers_au, dtype=float)
+    norms = np.linalg.norm(rel, axis=1)
+    return rel / np.maximum(norms[:, None], 1.0e-300)
+
+
+def _apply_first_order_aberration(unit_vectors: Any, observer_velocity_au_d: Any) -> Any:
+    import numpy as np
+
+    unit = np.asarray(unit_vectors, dtype=float)
+    beta = np.asarray(observer_velocity_au_d, dtype=float) / (C_M_S * SECONDS_PER_DAY / AU_M)
+    transverse_beta = beta - unit * np.sum(unit * beta, axis=1)[:, None]
+    apparent = unit + transverse_beta
+    norms = np.linalg.norm(apparent, axis=1)
+    return apparent / np.maximum(norms[:, None], 1.0e-300)
+
+
+def _angular_residuals_arcsec_from_units(predicted: Any, observed: Any) -> Any:
+    import numpy as np
+
+    pred = np.asarray(predicted, dtype=float)
+    obs = np.asarray(observed, dtype=float)
+    dots = np.clip(np.einsum("ij,ij->i", pred, obs), -1.0, 1.0)
+    return np.degrees(np.arccos(dots)) * 3600.0
+
+
+def _sun_state_at(perturbers: dict[str, dict[str, Any]], jd_value: float) -> tuple[Any, Any]:
+    import numpy as np
+
+    sun = perturbers.get("sun")
+    if sun is None:
+        return np.zeros(3, dtype=float), np.zeros(3, dtype=float)
+    sun_jd = np.asarray(sun.get("jd_tdb", []), dtype=float)
+    if len(sun_jd) == 0:
+        return np.zeros(3, dtype=float), np.zeros(3, dtype=float)
+    return (
+        _interp_vector(sun_jd, sun["positions_au"], float(jd_value)),
+        _interp_vector(sun_jd, sun["velocities_au_d"], float(jd_value)),
+    )
+
+
+def _astrometry_only_state_candidates(
+    obs: dict[str, Any],
+    state_epoch_jd: float,
+    perturbers: dict[str, dict[str, Any]],
+    frame: str,
+    max_candidates: int = 8,
+) -> tuple[list[Any], dict[str, Any]]:
+    import numpy as np
+
+    jd = np.asarray(obs["jd"], dtype=float)
+    los = np.asarray(obs["los"], dtype=float)
+    observer = np.asarray(obs["observer"], dtype=float)
+    observer_velocity = np.asarray(obs["observer_velocity"], dtype=float)
+    if len(jd) < 2:
+        raise SourceError("Tier C observation-only OD seed needs at least two observations")
+
+    span = max(float(jd[-1] - jd[0]), 1.0e-9)
+    pair_set: set[tuple[int, int]] = {(0, len(jd) - 1)}
+    if len(jd) >= 4:
+        pair_set.add((0, int(round((len(jd) - 1) * 0.67))))
+        pair_set.add((int(round((len(jd) - 1) * 0.33)), len(jd) - 1))
+    if len(jd) >= 6:
+        pair_set.add((int(round((len(jd) - 1) * 0.20)), int(round((len(jd) - 1) * 0.80))))
+    pairs = sorted((i, j) for i, j in pair_set if 0 <= i < j < len(jd) and abs(float(jd[j] - jd[i])) > 1.0e-7)
+    if not pairs:
+        raise SourceError("Tier C observation-only OD seed could not form a usable observation pair")
+
+    # Broad topocentric range grid for NEOs. This is intentionally only a seed
+    # search; the final state comes from the weighted N-body angular OD solve.
+    range_grid = np.asarray(
+        [0.01, 0.02, 0.04, 0.07, 0.10, 0.13, 0.16, 0.20, 0.25, 0.32, 0.40, 0.50, 0.65, 0.80, 1.0, 1.6, 2.5, 4.0, 6.5],
+        dtype=float,
+    )
+    scored: list[tuple[float, Any, tuple[int, int], float, float]] = []
+    epoch_sun_pos, epoch_sun_vel = _sun_state_at(perturbers, float(state_epoch_jd))
+
+    for i, j in pairs:
+        dt_obs = float(jd[j] - jd[i])
+        for rho_i in range_grid:
+            pos_i = observer[i] + float(rho_i) * los[i]
+            for rho_j in range_grid:
+                pos_j = observer[j] + float(rho_j) * los[j]
+                velocity = (pos_j - pos_i) / dt_obs
+                epoch_position = pos_j + velocity * float(state_epoch_jd - jd[j])
+                state = np.concatenate([epoch_position, velocity])
+
+                linear_positions = epoch_position[None, :] + (jd - float(state_epoch_jd))[:, None] * velocity[None, :]
+                pred = _topocentric_unit_vectors(linear_positions, observer)
+                pred = _apply_first_order_aberration(pred, observer_velocity)
+                angular = _angular_residuals_arcsec_from_units(pred, los)
+                rms = float(np.sqrt(np.mean(angular * angular)))
+
+                if frame == "barycentric":
+                    rel_pos = epoch_position - epoch_sun_pos
+                    rel_vel = velocity - epoch_sun_vel
+                else:
+                    rel_pos = epoch_position
+                    rel_vel = velocity
+                r_norm = max(float(np.linalg.norm(rel_pos)), 1.0e-300)
+                speed = float(np.linalg.norm(rel_vel))
+                mu_sun = GM_SUN_M3_S2 * (SECONDS_PER_DAY * SECONDS_PER_DAY) / (AU_M**3)
+                v_circ = math.sqrt(mu_sun / r_norm)
+                energy = 0.5 * speed * speed - mu_sun / r_norm
+                speed_penalty = max(0.0, speed / max(3.0 * v_circ, 1.0e-12) - 1.0) * 2.0e5
+                distance_penalty = 0.0
+                if not (0.03 <= r_norm <= 12.0):
+                    distance_penalty += 2.0e5
+                if energy > 0.0:
+                    distance_penalty += min(2.0e5, energy / max(mu_sun, 1.0e-12) * 2.0e5)
+                score = rms + speed_penalty + distance_penalty + 1.0e-3 * span
+                if np.all(np.isfinite(state)) and math.isfinite(score):
+                    scored.append((float(score), state, (i, j), float(rho_i), float(rho_j)))
+
+    if not scored:
+        raise SourceError("Tier C observation-only OD seed search produced no finite candidates")
+    scored.sort(key=lambda item: item[0])
+    candidates: list[Any] = []
+
+    def add_candidate(state: Any) -> bool:
+        if not any(float(np.linalg.norm(state - existing)) < 1.0e-8 for existing in candidates):
+            candidates.append(state)
+            return True
+        return False
+
+    primary_count = max(1, int(max_candidates) // 4)
+    for _, state, _, _, _ in scored:
+        add_candidate(state)
+        if len(candidates) >= primary_count:
+            break
+    # Angles-only arcs often have a range ambiguity: a straight-line seed can
+    # favor a distant, nearly linear track even when the true NEO range is much
+    # smaller. Preserve range-diverse starts so the N-body differential
+    # correction has a fair chance to find the close solution.
+    full_pair = (0, len(jd) - 1)
+    full_pair_scored = [item for item in scored if item[2] == full_pair]
+    full_pair_limit = max(primary_count + 1, int(max_candidates) // 2)
+    full_pair_targets = [0.10, 0.16, 0.25, 0.40, 0.65, 1.0, 1.6, 2.5, 4.0]
+    for target_range in full_pair_targets:
+        if len(candidates) >= full_pair_limit:
+            break
+        if not full_pair_scored:
+            break
+        best_full_arc = min(
+            full_pair_scored,
+            key=lambda item: max(
+                abs(math.log(max(item[3], 1.0e-12) / float(target_range))),
+                abs(math.log(max(item[4], 1.0e-12) / float(target_range))),
+            )
+            + 0.01 * math.log1p(max(item[0], 0.0)),
+        )
+        add_candidate(best_full_arc[1])
+    range_targets = [0.07, 0.10, 0.13, 0.16, 0.20, 0.25, 0.32, 0.40, 0.65, 1.0, 1.6, 2.5, 4.0, 6.5]
+    for target_range in range_targets:
+        if len(candidates) >= int(max_candidates):
+            break
+        best_for_range = min(
+            scored,
+            key=lambda item: max(
+                abs(math.log(max(item[3], 1.0e-12) / float(target_range))),
+                abs(math.log(max(item[4], 1.0e-12) / float(target_range))),
+            )
+            + 0.015 * math.log1p(max(item[0], 0.0)),
+        )
+        add_candidate(best_for_range[1])
+    for _, state, _, _, _ in scored:
+        if len(candidates) >= int(max_candidates):
+            break
+        add_candidate(state)
+    while len(candidates) > int(max_candidates):
+        candidates.pop()
+    best_score, best_state, best_pair, best_rho_i, best_rho_j = scored[0]
+    diagnostics = {
+        "astrometry_seed_method": "observation_only_topocentric_range_grid_multistart",
+        "astrometry_seed_candidate_count": int(len(scored)),
+        "astrometry_seed_used_multistart_count": int(len(candidates)),
+        "astrometry_seed_best_linear_rms_arcsec": float(best_score),
+        "astrometry_seed_best_pair_indices": [int(best_pair[0]), int(best_pair[1])],
+        "astrometry_seed_best_pair_jd_tdb": [float(jd[best_pair[0]]), float(jd[best_pair[1]])],
+        "astrometry_seed_best_ranges_au": [float(best_rho_i), float(best_rho_j)],
+        "astrometry_seed_state_epoch_jd_tdb": float(state_epoch_jd),
+        "astrometry_seed_state_norm_au": float(np.linalg.norm(best_state[:3])),
+        "astrometry_seed_velocity_norm_au_d": float(np.linalg.norm(best_state[3:])),
+    }
+    return candidates, diagnostics
+
+
+def _thin_pre_cutoff_astrometry(obs: dict[str, Any], max_observations: int) -> tuple[dict[str, Any], list[int]]:
+    import numpy as np
+
+    jd = np.asarray(obs["jd"], dtype=float)
+    if int(max_observations) <= 0 or len(jd) <= int(max_observations):
+        return obs, list(range(len(jd)))
+    count = int(max_observations)
+    indices = sorted({int(round(i * (len(jd) - 1) / max(count - 1, 1))) for i in range(count)})
+    if len(indices) < count:
+        for idx in range(len(jd)):
+            if idx not in indices:
+                indices.append(idx)
+            if len(indices) >= count:
+                break
+        indices = sorted(indices)
+    index_arr = np.asarray(indices, dtype=int)
+    thinned = dict(obs)
+    for key, value in obs.items():
+        if isinstance(value, np.ndarray) and len(value) == len(jd):
+            thinned[key] = value[index_arr]
+    return thinned, indices
+
+
+def _filter_astrometry_rows(obs: dict[str, Any], mask: Any) -> dict[str, Any]:
+    import numpy as np
+
+    jd = np.asarray(obs["jd"], dtype=float)
+    mask_arr = np.asarray(mask, dtype=bool)
+    filtered = dict(obs)
+    for key, value in obs.items():
+        if isinstance(value, np.ndarray) and len(value) == len(jd):
+            filtered[key] = value[mask_arr]
+    return filtered
 
 
 def _fit_pre_cutoff_astrometric_state(
     astrometry_csv: Path,
     cutoff_jd: float,
-    initial_guess_au_d: Any,
     min_observations: int,
+    neo: NEOObject,
+    hypothesis: HypothesisTerms,
+    perturbers: dict[str, dict[str, Any]],
+    frame: str,
+    weights: tuple[float, float, float],
+    max_step_days: float,
+    phase_warp_gain: float,
+    cascade_accel_au_d2: float | None,
+    integrator_method: str,
+    integrator_rtol: float,
+    integrator_atol: float,
+    include_relativity: bool,
+    include_standard_nongrav: bool,
+    max_fit_observations: int = 0,
+    max_seed_candidates: int = 16,
+    fit_max_nfev: int = 300,
+    holdout_observations: int = 0,
+    astrometry_start_jd: float | None = None,
+    max_arc_days: float = 0.0,
 ) -> tuple[Any, dict[str, Any]]:
     import numpy as np
 
-    obs = _read_pre_cutoff_astrometry(astrometry_csv, cutoff_jd, min_observations)
-    guess = np.asarray(initial_guess_au_d, dtype=float)
+    obs = _read_pre_cutoff_astrometry(astrometry_csv, cutoff_jd, min_observations, astrometry_start_jd)
+    source_observation_count = int(len(obs["jd"]))
+    max_arc_days = float(max_arc_days or 0.0)
+    if max_arc_days > 0.0:
+        source_jd = np.asarray(obs["jd"], dtype=float)
+        latest_jd = float(source_jd[-1])
+        recent_mask = source_jd >= latest_jd - max_arc_days
+        recent_count = int(np.count_nonzero(recent_mask))
+        if recent_count < int(min_observations):
+            raise SourceError(
+                "Tier C astrometry arc rejected before OD: "
+                f"{recent_count} rows are available within the configured {max_arc_days:g} d recent-arc guard, "
+                f"but {int(min_observations)} are required. Use a denser pre-cutoff astrometry bundle "
+                "or relax --astrometry-max-arc-days for a slower long-arc diagnostic run."
+            )
+        obs = _filter_astrometry_rows(obs, recent_mask)
+    obs, selected_indices = _thin_pre_cutoff_astrometry(obs, int(max_fit_observations))
+    if len(obs["jd"]) < int(min_observations):
+        raise SourceError(
+            f"Tier C astrometry thinning left fewer than {int(min_observations)} rows; "
+            f"got {len(obs['jd'])}"
+        )
     obs_jd = np.asarray(obs["jd"], dtype=float)
     los = np.asarray(obs["los"], dtype=float)
     observer = np.asarray(obs["observer"], dtype=float)
+    observer_velocity = np.asarray(obs["observer_velocity"], dtype=float)
     sigma_arcsec = np.maximum(np.asarray(obs["sigma_arcsec"], dtype=float), 0.05)
     sigma = sigma_arcsec / 206264.80624709636
-    dt_days = obs_jd - float(cutoff_jd)
+    c_au_d = C_M_S * SECONDS_PER_DAY / AU_M
+    fit_epoch_jd = float(obs_jd[-1])
+    full_prop_jd_asc = np.unique(np.concatenate([obs_jd, np.asarray([fit_epoch_jd], dtype=float)]))
+    required_min_jd = min(float(full_prop_jd_asc[0]), float(cutoff_jd), fit_epoch_jd)
+    required_max_jd = max(float(full_prop_jd_asc[-1]), float(cutoff_jd), fit_epoch_jd)
+    for name, body in perturbers.items():
+        if "jd_tdb" not in body:
+            continue
+        body_jd = np.asarray(body["jd_tdb"], dtype=float)
+        if len(body_jd) and (required_min_jd < float(np.min(body_jd)) - 1.0e-9 or required_max_jd > float(np.max(body_jd)) + 1.0e-9):
+            raise SourceError(
+                "Tier C astrometry arc is outside the fetched perturber vector span "
+                f"for {name}; extend --date-min/--date-max or reduce the astrometry arc"
+            )
+    coarse_fit_step_days = max(
+        float(max_step_days),
+        min(32.0, max(1.0, float(obs_jd[-1] - obs_jd[0]) / 16.0)),
+    )
+    coarse_fit_rtol = max(float(integrator_rtol), 1.0e-7)
+    coarse_fit_atol = max(float(integrator_atol), 1.0e-9)
+    polish_fit_step_days = max(float(max_step_days), min(16.0, max(2.0, coarse_fit_step_days * 0.5)))
+    polish_fit_rtol = max(float(integrator_rtol), 1.0e-9)
+    polish_fit_atol = max(float(integrator_atol), 1.0e-11)
+    fit_integrator_method = _parse_integrator_method(integrator_method)
 
-    def predict_unit(state: Any, mask: Any | None = None) -> Any:
+    def propagate_to_observations(
+        state: Any,
+        mask: Any | None = None,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+    ) -> Any:
         state_arr = np.asarray(state, dtype=float)
-        use_dt = dt_days if mask is None else dt_days[mask]
-        use_observer = observer if mask is None else observer[mask]
-        pos = state_arr[:3] + use_dt[:, None] * state_arr[3:6]
-        rel = pos - use_observer
-        norms = np.linalg.norm(rel, axis=1)
-        return rel / np.maximum(norms[:, None], 1.0e-300)
+        if mask is None:
+            target_jd = obs_jd
+        else:
+            target_jd = obs_jd[np.asarray(mask, dtype=bool)]
+        if len(target_jd) == 0:
+            return np.empty((0, 6), dtype=float)
+        prop_jd_asc = np.unique(np.concatenate([np.asarray(target_jd, dtype=float), np.asarray([fit_epoch_jd], dtype=float)]))
+        prop_jd_desc = prop_jd_asc[::-1]
+        reference = np.repeat(state_arr.reshape(1, 6), len(prop_jd_desc), axis=0)
+        propagated_desc, _ = _integrate_cascade_dynamics(
+            neo,
+            hypothesis,
+            prop_jd_desc,
+            state_arr,
+            reference,
+            perturbers,
+            frame,
+            weights,
+            max_step_days if max_step_override is None else float(max_step_override),
+            phase_warp_gain,
+            cascade_accel_au_d2,
+            fit_integrator_method,
+            integrator_rtol if rtol_override is None else float(rtol_override),
+            integrator_atol if atol_override is None else float(atol_override),
+            0.0,
+            [],
+            include_relativity,
+            include_standard_nongrav,
+        )
+        propagated_asc = np.asarray(propagated_desc, dtype=float)[::-1]
+        return np.column_stack(
+            [np.interp(target_jd, prop_jd_asc, propagated_asc[:, dim]) for dim in range(6)]
+        )
 
-    def angular_residual_arcsec(state: Any) -> Any:
-        pred = predict_unit(state)
-        dots = np.clip(np.einsum("ij,ij->i", pred, los), -1.0, 1.0)
-        return np.degrees(np.arccos(dots)) * 3600.0
+    def propagate_state_between(
+        state: Any,
+        start_jd: float,
+        target_jd: float,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+    ) -> Any:
+        state_arr = np.asarray(state, dtype=float)
+        start = float(start_jd)
+        target = float(target_jd)
+        if abs(target - start) <= 1.0e-10:
+            return state_arr.copy()
+        jd_path = np.asarray([start, target], dtype=float)
+        reference = np.repeat(state_arr.reshape(1, 6), len(jd_path), axis=0)
+        propagated, _ = _integrate_cascade_dynamics(
+            neo,
+            hypothesis,
+            jd_path,
+            state_arr,
+            reference,
+            perturbers,
+            frame,
+            weights,
+            max_step_days if max_step_override is None else float(max_step_override),
+            phase_warp_gain,
+            cascade_accel_au_d2,
+            fit_integrator_method,
+            integrator_rtol if rtol_override is None else float(rtol_override),
+            integrator_atol if atol_override is None else float(atol_override),
+            0.0,
+            [],
+            include_relativity,
+            include_standard_nongrav,
+        )
+        return np.asarray(propagated[-1], dtype=float)
 
-    def residuals_for(mask: Any) -> Any:
-        use_los = los[mask]
-        use_sigma = sigma[mask]
+    def propagate_from_fit_epoch(state: Any, target_jd: float) -> Any:
+        return propagate_state_between(state, fit_epoch_jd, target_jd)
 
-        def residuals(state: Any) -> Any:
-            pred = predict_unit(state, mask)
-            return (np.cross(pred, use_los) / use_sigma[:, None]).ravel()
-
-        return residuals
+    seed_candidates, seed_diagnostics = _astrometry_only_state_candidates(
+        obs,
+        fit_epoch_jd,
+        perturbers,
+        frame,
+        max_candidates=max(1, int(max_seed_candidates)),
+    )
 
     try:
         from scipy.optimize import least_squares  # type: ignore
     except Exception as exc:
         raise SourceError("Tier C astrometric initial-state fitting requires scipy.optimize.least_squares") from exc
 
-    x_scale = np.array(
-        [
-            max(abs(float(guess[0])), 0.1),
-            max(abs(float(guess[1])), 0.1),
-            max(abs(float(guess[2])), 0.1),
-            max(abs(float(guess[3])), 1.0e-4),
-            max(abs(float(guess[4])), 1.0e-4),
-            max(abs(float(guess[5])), 1.0e-4),
-        ],
-        dtype=float,
-    )
-    fit_mask = np.ones(len(obs_jd), dtype=bool)
-    result = least_squares(residuals_for(fit_mask), guess, x_scale=x_scale, loss="soft_l1", f_scale=1.0, max_nfev=2000)
+    def shooting_seed_candidates() -> tuple[list[Any], dict[str, Any]]:
+        if len(obs_jd) < 2:
+            return [], {"astrometry_shooting_seed_count": 0}
+        first_index = 0
+        last_index = len(obs_jd) - 1
+        dt_pair = float(obs_jd[last_index] - obs_jd[first_index])
+        if abs(dt_pair) <= 1.0e-9:
+            return [], {"astrometry_shooting_seed_count": 0}
+        range_grid = [0.07, 0.10, 0.13, 0.16, 0.20, 0.25, 0.32, 0.40, 0.50, 0.65, 0.80, 1.0, 1.3, 1.6, 2.0, 2.5, 3.2, 4.0, 5.0, 6.5]
+        all_range_pairs: list[tuple[float, float]] = []
+        for i in range(len(range_grid) - 1):
+            all_range_pairs.append((range_grid[i], range_grid[i + 1]))
+            all_range_pairs.append((range_grid[i + 1], range_grid[i]))
+        for rho in range_grid:
+            all_range_pairs.append((rho, rho))
+
+        linear_rows: list[tuple[float, float, float]] = []
+        for rho_i, rho_j in all_range_pairs:
+            pos_i = observer[first_index] + float(rho_i) * los[first_index]
+            pos_j = observer[last_index] + float(rho_j) * los[last_index]
+            velocity = (pos_j - pos_i) / dt_pair
+            epoch_position = pos_j + velocity * float(fit_epoch_jd - obs_jd[last_index])
+            linear_positions = epoch_position[None, :] + (obs_jd - fit_epoch_jd)[:, None] * velocity[None, :]
+            pred = _topocentric_unit_vectors(linear_positions, observer)
+            pred = _apply_first_order_aberration(pred, observer_velocity)
+            angular = _angular_residuals_arcsec_from_units(pred, los)
+            speed = float(np.linalg.norm(velocity))
+            speed_penalty = max(0.0, speed / 0.10 - 1.0) * 2.0e4
+            score = float(np.sqrt(np.mean(angular * angular))) + speed_penalty
+            if math.isfinite(score):
+                linear_rows.append((score, float(rho_i), float(rho_j)))
+        linear_rows.sort(key=lambda row: row[0])
+
+        shortlist: list[tuple[float, float]] = []
+
+        def add_pair(rho_i: float, rho_j: float) -> None:
+            pair = (float(rho_i), float(rho_j))
+            if pair not in shortlist:
+                shortlist.append(pair)
+
+        anchor_pairs = [
+            (0.10, 0.16),
+            (0.16, 0.20),
+            (0.25, 0.32),
+            (0.40, 0.50),
+            (0.65, 0.80),
+            (0.80, 1.0),
+            (1.3, 1.6),
+            (2.0, 2.5),
+            (2.5, 3.2),
+            (3.2, 4.0),
+            (5.0, 6.5),
+        ]
+        for rho_i, rho_j in anchor_pairs:
+            add_pair(rho_i, rho_j)
+        for _, rho_i, rho_j in linear_rows[: max(3, min(8, int(max_seed_candidates)))]:
+            add_pair(rho_i, rho_j)
+        for target_range in [0.10, 0.16, 0.25, 0.40, 0.65, 1.0, 1.6, 2.5, 4.0, 6.5]:
+            if not linear_rows:
+                break
+            _, rho_i, rho_j = min(
+                linear_rows,
+                key=lambda row: max(
+                    abs(math.log(max(row[1], 1.0e-12) / target_range)),
+                    abs(math.log(max(row[2], 1.0e-12) / target_range)),
+                )
+                + 0.02 * math.log1p(max(row[0], 0.0)),
+            )
+            add_pair(rho_i, rho_j)
+            if len(shortlist) >= max(10, min(20, int(max_seed_candidates) + 8)):
+                break
+
+        trial_rows: list[tuple[float, float, Any, float, float]] = []
+        residuals: list[float] = []
+        trial_budget = max(6, min(len(shortlist), int(max_seed_candidates)))
+        for rho_i, rho_j in shortlist[:trial_budget]:
+            pos_i = observer[first_index] + float(rho_i) * los[first_index]
+            pos_j = observer[last_index] + float(rho_j) * los[last_index]
+            velocity_guess = (pos_j - pos_i) / dt_pair
+            scale = max(float(np.linalg.norm(pos_j - pos_i)), 0.05)
+
+            def endpoint_residual(velocity: Any) -> Any:
+                start_state = np.concatenate([pos_i, np.asarray(velocity, dtype=float)])
+                try:
+                    end_state = propagate_state_between(
+                        start_state,
+                        float(obs_jd[first_index]),
+                        float(obs_jd[last_index]),
+                        max_step_override=coarse_fit_step_days,
+                        rtol_override=coarse_fit_rtol,
+                        atol_override=coarse_fit_atol,
+                    )
+                except Exception:
+                    return np.full(3, 1.0e9, dtype=float)
+                return (np.asarray(end_state[:3], dtype=float) - pos_j) / scale
+
+            try:
+                shot = least_squares(
+                    endpoint_residual,
+                    np.clip(velocity_guess, -0.25 + 1.0e-12, 0.25 - 1.0e-12),
+                    x_scale=np.maximum(np.abs(velocity_guess), 1.0e-4),
+                    bounds=(-0.25, 0.25),
+                    loss="linear",
+                    max_nfev=10,
+                )
+                start_state = np.concatenate([pos_i, np.asarray(shot.x, dtype=float)])
+                epoch_state = propagate_state_between(
+                    start_state,
+                    float(obs_jd[first_index]),
+                    fit_epoch_jd,
+                    max_step_override=coarse_fit_step_days,
+                    rtol_override=coarse_fit_rtol,
+                    atol_override=coarse_fit_atol,
+                )
+                if np.all(np.isfinite(epoch_state)):
+                    linear_positions = np.asarray(epoch_state[:3], dtype=float)[None, :] + (obs_jd - fit_epoch_jd)[:, None] * np.asarray(epoch_state[3:6], dtype=float)[None, :]
+                    pred = _topocentric_unit_vectors(linear_positions, observer)
+                    pred = _apply_first_order_aberration(pred, observer_velocity)
+                    angular = _angular_residuals_arcsec_from_units(pred, los)
+                    linear_rms = float(np.sqrt(np.mean(angular * angular)))
+                    endpoint_au = float(np.linalg.norm(endpoint_residual(shot.x)) * scale)
+                    trial_rows.append((linear_rms, endpoint_au, epoch_state, float(rho_i), float(rho_j)))
+                    residuals.append(endpoint_au)
+            except Exception:
+                continue
+        trial_rows.sort(key=lambda row: row[0])
+        out: list[Any] = []
+        selected_ranges: list[list[float]] = []
+        max_out = max(1, int(max_seed_candidates))
+
+        def add_trial(row: tuple[float, float, Any, float, float]) -> None:
+            _, _, state, rho_i, rho_j = row
+            if len(out) >= max_out:
+                return
+            if not any(float(np.linalg.norm(state - existing)) < 1.0e-8 for existing in out):
+                out.append(state)
+                selected_ranges.append([rho_i, rho_j])
+
+        for row in trial_rows[: max(1, max_out // 3)]:
+            add_trial(row)
+        for target_range in [0.12, 0.20, 0.32, 0.50, 0.80, 1.3, 2.0, 3.2, 5.0]:
+            if len(out) >= max_out or not trial_rows:
+                break
+            best_for_range = min(
+                trial_rows,
+                key=lambda row: max(
+                    abs(math.log(max(row[3], 1.0e-12) / target_range)),
+                    abs(math.log(max(row[4], 1.0e-12) / target_range)),
+                )
+                + 0.015 * math.log1p(max(row[0], 0.0)),
+            )
+            add_trial(best_for_range)
+        for row in trial_rows:
+            if len(out) >= max_out:
+                break
+            add_trial(row)
+        return out, {
+            "astrometry_shooting_seed_count": int(len(out)),
+            "astrometry_shooting_seed_trial_count": int(len(trial_rows)),
+            "astrometry_shooting_seed_shortlist_count": int(len(shortlist)),
+            "astrometry_shooting_seed_selected_ranges_au": selected_ranges,
+            "astrometry_shooting_seed_best_linear_rms_arcsec": float(trial_rows[0][0]) if trial_rows else float("nan"),
+            "astrometry_shooting_seed_best_endpoint_residual_au": float(min(residuals)) if residuals else float("nan"),
+            "astrometry_shooting_seed_method": "staged_range_diverse_full_arc_nbody_endpoint_shooting",
+        }
+
+    shooting_candidates, shooting_diagnostics = shooting_seed_candidates()
+    combined_candidates: list[Any] = []
+    shooting_limit = max(1, min(len(shooting_candidates), int(max_seed_candidates)))
+    ordered_seed_pool = [*shooting_candidates[:shooting_limit], *seed_candidates, *shooting_candidates[shooting_limit:]]
+    for state in ordered_seed_pool:
+        state_arr = np.asarray(state, dtype=float)
+        if not any(float(np.linalg.norm(state_arr - existing)) < 1.0e-8 for existing in combined_candidates):
+            combined_candidates.append(state_arr)
+        if len(combined_candidates) >= max(1, int(max_seed_candidates)):
+            break
+    seed_candidates = combined_candidates
+    seed_diagnostics.update(shooting_diagnostics)
+
+    def predict_unit(
+        state: Any,
+        mask: Any | None = None,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+    ) -> Any:
+        mask_arr = None if mask is None else np.asarray(mask, dtype=bool)
+        obs_state = propagate_to_observations(
+            state,
+            mask=mask_arr,
+            max_step_override=max_step_override,
+            rtol_override=rtol_override,
+            atol_override=atol_override,
+        )
+        pos = np.asarray(obs_state[:, :3], dtype=float)
+        vel = np.asarray(obs_state[:, 3:6], dtype=float)
+        use_observer = observer if mask_arr is None else observer[mask_arr]
+        # Iterative first-order light-time correction: observations are received
+        # at obs_jd, while the topocentric direction points to the retarded
+        # object position.
+        emit_pos = pos.copy()
+        light_time_days = np.zeros(len(pos), dtype=float)
+        for _ in range(3):
+            rel_iter = emit_pos - use_observer
+            light_time_days = np.linalg.norm(rel_iter, axis=1) / max(c_au_d, 1.0e-300)
+            emit_pos = pos - vel * light_time_days[:, None]
+        rel = emit_pos - use_observer
+        use_velocity = observer_velocity if mask_arr is None else observer_velocity[mask_arr]
+        norms = np.linalg.norm(rel, axis=1)
+        unit = rel / np.maximum(norms[:, None], 1.0e-300)
+        return _apply_first_order_aberration(unit, use_velocity)
+
+    def angular_residual_arcsec(state: Any) -> Any:
+        pred = predict_unit(state)
+        return _angular_residuals_arcsec_from_units(pred, los)
+
+    def tangent_basis(observed: Any) -> tuple[Any, Any]:
+        ref = np.asarray([0.0, 0.0, 1.0], dtype=float)
+        if abs(float(np.dot(ref, observed))) > 0.92:
+            ref = np.asarray([0.0, 1.0, 0.0], dtype=float)
+        east = np.cross(ref, observed)
+        east = east / max(float(np.linalg.norm(east)), 1.0e-300)
+        north = np.cross(observed, east)
+        north = north / max(float(np.linalg.norm(north)), 1.0e-300)
+        return east, north
+
+    def residuals_for(
+        mask: Any,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+    ) -> Any:
+        use_los = los[mask]
+        use_sigma = sigma[mask]
+        bases = [tangent_basis(row) for row in use_los]
+
+        def residuals(state: Any) -> Any:
+            state_arr = np.asarray(state, dtype=float)
+            penalty = np.full(2 * len(use_los), 1.0e9, dtype=float)
+            if (
+                state_arr.shape != (6,)
+                or not np.all(np.isfinite(state_arr))
+                or float(np.linalg.norm(state_arr[:3])) > 12.0
+                or float(np.linalg.norm(state_arr[:3])) < 0.02
+                or float(np.linalg.norm(state_arr[3:])) > 0.25
+            ):
+                return penalty
+            pred = predict_unit(
+                state_arr,
+                mask,
+                max_step_override=max_step_override,
+                rtol_override=rtol_override,
+                atol_override=atol_override,
+            )
+            delta = pred - use_los
+            out: list[float] = []
+            for idx, (east, north) in enumerate(bases):
+                out.append(float(np.dot(delta[idx], east)) / float(use_sigma[idx]))
+                out.append(float(np.dot(delta[idx], north)) / float(use_sigma[idx]))
+            return np.asarray(out, dtype=float)
+
+        return residuals
+
+    holdout_mask = np.zeros(len(obs_jd), dtype=bool)
+    if int(holdout_observations) > 0 and len(obs_jd) >= int(min_observations) + int(holdout_observations):
+        count = max(2, int(holdout_observations))
+        eligible = np.arange(max(1, len(obs_jd) - 1), dtype=int)
+        indices = sorted(
+            {
+                int(eligible[min(len(eligible) - 1, max(0, round((i + 1) * len(eligible) / (count + 1)) - 1))])
+                for i in range(count)
+            }
+        )
+        holdout_mask[np.asarray(indices, dtype=int)] = True
+    elif len(obs_jd) >= max(12, int(min_observations) + 3):
+        every = max(5, len(obs_jd) // 5)
+        holdout_mask[np.arange(len(obs_jd)) % every == every - 1] = True
+        holdout_mask[-1] = False
+        if int(np.count_nonzero(~holdout_mask)) < int(min_observations) or int(np.count_nonzero(holdout_mask)) < 2:
+            holdout_mask[:] = False
+    train_mask = ~holdout_mask
+
+    def x_scale_for(seed: Any) -> Any:
+        seed_arr = np.asarray(seed, dtype=float)
+        return np.array(
+            [
+                max(abs(float(seed_arr[0])), 0.1),
+                max(abs(float(seed_arr[1])), 0.1),
+                max(abs(float(seed_arr[2])), 0.1),
+                max(abs(float(seed_arr[3])), 1.0e-4),
+                max(abs(float(seed_arr[4])), 1.0e-4),
+                max(abs(float(seed_arr[5])), 1.0e-4),
+            ],
+            dtype=float,
+        )
+
+    state_lower = np.asarray([-12.0, -12.0, -12.0, -0.25, -0.25, -0.25], dtype=float)
+    state_upper = np.asarray([12.0, 12.0, 12.0, 0.25, 0.25, 0.25], dtype=float)
+
+    def bounded_seed(seed: Any) -> Any:
+        seed_arr = np.asarray(seed, dtype=float)
+        return np.clip(seed_arr, state_lower + 1.0e-12, state_upper - 1.0e-12)
+
+    fit_mask = train_mask.copy()
+
+    def sparse_tail_mask(base_mask: Any, min_count: int, max_count: int, max_span_days: float) -> Any:
+        base = np.asarray(base_mask, dtype=bool)
+        idx = np.flatnonzero(base)
+        if len(idx) == 0:
+            return base.copy()
+        span_start = float(obs_jd[idx[-1]]) - float(max_span_days)
+        selected = idx[obs_jd[idx] >= span_start]
+        if len(selected) < int(min_count):
+            selected = idx[-min(len(idx), int(min_count)) :]
+        if int(max_count) > 0 and len(selected) > int(max_count):
+            keep = sorted({int(round(i * (len(selected) - 1) / max(int(max_count) - 1, 1))) for i in range(int(max_count))})
+            selected = selected[np.asarray(keep, dtype=int)]
+        out = np.zeros(len(obs_jd), dtype=bool)
+        out[np.asarray(selected, dtype=int)] = True
+        return out
+
+    train_count = int(np.count_nonzero(train_mask))
+    short_mask = sparse_tail_mask(train_mask, min_count=min(train_count, 6), max_count=min(train_count, 10), max_span_days=10.0)
+    multi_mask = sparse_tail_mask(train_mask, min_count=min(train_count, 12), max_count=min(train_count, 24), max_span_days=60.0)
+    coarse_results: list[tuple[float, Any, Any, int]] = []
+    best_result = None
+    best_scale = None
+    best_cost = float("inf")
+    if fit_integrator_method == "RK4":
+        short_pass_nfev = max(8, min(int(fit_max_nfev), 18))
+        multi_pass_nfev = max(10, min(int(fit_max_nfev), 30))
+        coarse_pass_nfev = max(12, min(int(fit_max_nfev), 50))
+        final_pass_nfev = max(20, int(fit_max_nfev))
+    else:
+        short_pass_nfev = max(8, min(int(fit_max_nfev), max(10, int(round(float(fit_max_nfev) * 0.20)))))
+        multi_pass_nfev = max(10, min(int(fit_max_nfev), max(16, int(round(float(fit_max_nfev) * 0.35)))))
+        coarse_pass_nfev = max(12, min(int(fit_max_nfev), max(24, int(round(float(fit_max_nfev) * 0.55)))))
+        final_pass_nfev = max(16, min(int(fit_max_nfev), max(36, int(round(float(fit_max_nfev) * 0.70)))))
+    second_pass_nfev = max(12, int(round(final_pass_nfev * 0.5)))
+    stage_specs = [
+        ("short_arc", short_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, short_pass_nfev),
+        ("multi_night", multi_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, multi_pass_nfev),
+        ("full_pre_cutoff", fit_mask, polish_fit_step_days, polish_fit_rtol, polish_fit_atol, coarse_pass_nfev),
+    ]
+    stage_plan = [
+        {
+            "stage": name,
+            "observation_count": int(np.count_nonzero(mask)),
+            "arc_days": float(obs_jd[np.flatnonzero(mask)[-1]] - obs_jd[np.flatnonzero(mask)[0]]) if int(np.count_nonzero(mask)) >= 2 else 0.0,
+            "max_nfev": int(max_nfev),
+            "max_step_days": float(step_days),
+            "rtol": float(rtol_value),
+            "atol": float(atol_value),
+        }
+        for name, mask, step_days, rtol_value, atol_value, max_nfev in stage_specs
+    ]
+    for seed in seed_candidates:
+        seed = bounded_seed(seed)
+        seed_scale = x_scale_for(seed)
+        candidate = None
+        current = seed
+        total_nfev = 0
+        for _, stage_mask, step_days, rtol_value, atol_value, stage_nfev in stage_specs:
+            if int(np.count_nonzero(stage_mask)) < 3:
+                continue
+            candidate = least_squares(
+                residuals_for(
+                    stage_mask,
+                    max_step_override=step_days,
+                    rtol_override=rtol_value,
+                    atol_override=atol_value,
+                ),
+                bounded_seed(current),
+                x_scale=seed_scale,
+                bounds=(state_lower, state_upper),
+                loss="soft_l1",
+                f_scale=1.0,
+                max_nfev=stage_nfev,
+            )
+            total_nfev += int(candidate.nfev)
+            current = bounded_seed(candidate.x)
+        if candidate is None:
+            continue
+        candidate_residual = residuals_for(
+            fit_mask,
+            max_step_override=polish_fit_step_days,
+            rtol_override=polish_fit_rtol,
+            atol_override=polish_fit_atol,
+        )(current)
+        candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
+        candidate.x = current
+        coarse_results.append((candidate_cost, candidate, seed_scale, total_nfev))
+    final_refined_seed_count = min(2, len(coarse_results))
+    for _, candidate, seed_scale, _ in sorted(coarse_results, key=lambda row: row[0])[:final_refined_seed_count]:
+        candidate = least_squares(
+            residuals_for(
+                fit_mask,
+                max_step_override=polish_fit_step_days,
+                rtol_override=polish_fit_rtol,
+                atol_override=polish_fit_atol,
+            ),
+            bounded_seed(candidate.x),
+            x_scale=seed_scale,
+            bounds=(state_lower, state_upper),
+            loss="soft_l1",
+            f_scale=1.0,
+            max_nfev=final_pass_nfev,
+        )
+        candidate_residual = residuals_for(
+            fit_mask,
+            max_step_override=polish_fit_step_days,
+            rtol_override=polish_fit_rtol,
+            atol_override=polish_fit_atol,
+        )(candidate.x)
+        candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
+        if candidate_cost < best_cost:
+            best_result = candidate
+            best_scale = seed_scale
+            best_cost = candidate_cost
+    if best_result is None or best_scale is None:
+        raise SourceError("Tier C observation-only OD multistart fit produced no candidate result")
+    result = best_result
+    x_scale = best_scale
     initial_angular_arcsec = angular_residual_arcsec(result.x)
-    median_abs = float(np.median(np.abs(initial_angular_arcsec)))
-    mad = float(np.median(np.abs(np.abs(initial_angular_arcsec) - median_abs)))
+    initial_train_arcsec = initial_angular_arcsec[train_mask]
+    median_abs = float(np.median(np.abs(initial_train_arcsec)))
+    mad = float(np.median(np.abs(np.abs(initial_train_arcsec) - median_abs)))
     robust_scale = max(1.4826 * mad, float(np.median(sigma_arcsec)), 0.2)
     rejection_limit = max(5.0 * robust_scale, 2.0)
-    candidate_mask = np.abs(initial_angular_arcsec) <= rejection_limit
-    if int(np.count_nonzero(candidate_mask)) >= int(min_observations) and int(np.count_nonzero(~candidate_mask)) > 0:
+    candidate_mask = train_mask & (np.abs(initial_angular_arcsec) <= rejection_limit)
+    if int(np.count_nonzero(candidate_mask)) >= int(min_observations) and int(np.count_nonzero(train_mask & ~candidate_mask)) > 0:
         fit_mask = candidate_mask
-        result = least_squares(residuals_for(fit_mask), result.x, x_scale=x_scale, loss="soft_l1", f_scale=1.0, max_nfev=2000)
+        result = least_squares(
+            residuals_for(
+                fit_mask,
+                max_step_override=polish_fit_step_days,
+                rtol_override=polish_fit_rtol,
+                atol_override=polish_fit_atol,
+            ),
+            bounded_seed(result.x),
+            x_scale=x_scale,
+            bounds=(state_lower, state_upper),
+            loss="soft_l1",
+            f_scale=1.0,
+            max_nfev=second_pass_nfev,
+        )
     fit_state = np.asarray(result.x, dtype=float)
     angular_arcsec = angular_residual_arcsec(fit_state)
     retained_arcsec = angular_arcsec[fit_mask]
+    holdout_arcsec = angular_arcsec[holdout_mask]
+    holdout_sigma_arcsec = sigma_arcsec[holdout_mask]
+    retained_rms_arcsec = float(np.sqrt(np.mean(retained_arcsec * retained_arcsec)))
+    all_obs_rms_arcsec = float(np.sqrt(np.mean(angular_arcsec * angular_arcsec)))
+    if int(np.count_nonzero(holdout_mask)) >= 2:
+        normalized_holdout = holdout_arcsec / np.maximum(holdout_sigma_arcsec, 1.0e-300)
+        holdout_rms_arcsec = float(np.sqrt(np.mean(holdout_arcsec * holdout_arcsec)))
+        holdout_normalized_rms = float(np.sqrt(np.mean(normalized_holdout * normalized_holdout)))
+        covariance_inflation = max(1.0, holdout_normalized_rms * holdout_normalized_rms)
+        covariance_calibration_status = "heldout_residual_inflated"
+    else:
+        holdout_rms_arcsec = float("nan")
+        holdout_normalized_rms = float("nan")
+        covariance_inflation = 1.0
+        covariance_calibration_status = "skipped-too-few-heldout-observations"
+    od_gate_rms_limit_arcsec = 2.0
+    od_holdout_gate_passed = (
+        int(np.count_nonzero(holdout_mask)) >= 2
+        and math.isfinite(holdout_rms_arcsec)
+        and holdout_rms_arcsec <= od_gate_rms_limit_arcsec
+    )
+    od_fit_gate_passed = math.isfinite(retained_rms_arcsec) and retained_rms_arcsec <= od_gate_rms_limit_arcsec
+    od_preforecast_gate_passed = bool(od_fit_gate_passed and od_holdout_gate_passed)
+    od_preforecast_gate_status = "accepted" if od_preforecast_gate_passed else "rejected"
     condition = float("nan")
     covariance_diag = [float("nan")] * 6
+    covariance_matrix: list[list[float]] = [[float("nan")] * 6 for _ in range(6)]
+    fit_covariance_diag = [float("nan")] * 6
+    fit_covariance_matrix: list[list[float]] = [[float("nan")] * 6 for _ in range(6)]
+    covariance_transition_status = "skipped-no-finite-fit-covariance"
+    covariance_transition_condition = float("nan")
+    fit_to_cutoff_status = "not-run"
     try:
         singular = np.linalg.svd(np.asarray(result.jac, dtype=float), compute_uv=False)
         finite = singular[np.isfinite(singular) & (singular > 0.0)]
@@ -3960,42 +5011,158 @@ def _fit_pre_cutoff_astrometric_state(
         jac = np.asarray(result.jac, dtype=float)
         dof = max(int(jac.shape[0] - jac.shape[1]), 1)
         residual_var = float(2.0 * result.cost / dof)
-        covariance = np.linalg.pinv(jac.T @ jac) * residual_var
-        covariance_diag = [float(value) for value in np.diag(covariance)]
+        covariance = np.linalg.pinv(jac.T @ jac) * residual_var * float(covariance_inflation)
+        fit_covariance_diag = [float(value) for value in np.diag(covariance)]
+        fit_covariance_matrix = [[float(value) for value in row] for row in covariance]
     except Exception:
         condition = float("nan")
+        covariance = np.full((6, 6), float("nan"), dtype=float)
+    try:
+        cutoff_state = propagate_from_fit_epoch(fit_state, float(cutoff_jd))
+        fit_to_cutoff_status = "ok"
+    except Exception as exc:
+        raise SourceError(f"Tier C failed to propagate fitted astrometric state to forecast cutoff: {exc}") from exc
+    cov_fit = np.asarray(covariance, dtype=float)
+    if cov_fit.shape == (6, 6) and np.all(np.isfinite(cov_fit)):
+        try:
+            stm = np.zeros((6, 6), dtype=float)
+            for dim in range(6):
+                base_scale = max(abs(float(fit_state[dim])), 1.0)
+                floor = 1.0e-8 if dim < 3 else 1.0e-10
+                step = max(base_scale * 1.0e-7, floor)
+                delta = np.zeros(6, dtype=float)
+                delta[dim] = step
+                covariance_step = max(float(max_step_days), 8.0)
+                covariance_rtol = max(float(integrator_rtol), 1.0e-8)
+                covariance_atol = max(float(integrator_atol), 1.0e-10)
+                plus = propagate_state_between(
+                    fit_state + delta,
+                    fit_epoch_jd,
+                    float(cutoff_jd),
+                    max_step_override=covariance_step,
+                    rtol_override=covariance_rtol,
+                    atol_override=covariance_atol,
+                )
+                minus = propagate_state_between(
+                    fit_state - delta,
+                    fit_epoch_jd,
+                    float(cutoff_jd),
+                    max_step_override=covariance_step,
+                    rtol_override=covariance_rtol,
+                    atol_override=covariance_atol,
+                )
+                stm[:, dim] = (plus - minus) / (2.0 * step)
+            covariance_cutoff = stm @ cov_fit @ stm.T
+            covariance_cutoff = 0.5 * (covariance_cutoff + covariance_cutoff.T)
+            covariance_diag = [float(value) for value in np.diag(covariance_cutoff)]
+            covariance_matrix = [[float(value) for value in row] for row in covariance_cutoff]
+            singular_stm = np.linalg.svd(stm, compute_uv=False)
+            finite_stm = singular_stm[np.isfinite(singular_stm) & (singular_stm > 0.0)]
+            if len(finite_stm) >= 2:
+                covariance_transition_condition = float(np.max(finite_stm) / np.min(finite_stm))
+            covariance_transition_status = "finite_difference_nbody_state_transition_to_cutoff"
+        except Exception as exc:
+            covariance_transition_status = f"skipped-state-transition-failed: {exc}"
+    rejected_indices = [int(index) for index in np.flatnonzero(train_mask & ~fit_mask)]
+    heldout_indices = [int(index) for index in np.flatnonzero(holdout_mask)]
+    station_count = int(len({str(value) for value in obs["station"] if str(value)}))
     diagnostics = {
         "astrometry_csv": str(obs["path"]),
         "astrometry_source_kind": "external_astrometry_csv",
+        "astrometry_source_observation_count": source_observation_count,
+        "astrometry_fit_observation_cap": int(max_fit_observations),
+        "astrometry_fit_selected_source_indices": selected_indices,
         "astrometry_observation_count": int(len(obs_jd)),
+        "astrometry_fit_training_candidate_count": int(np.count_nonzero(train_mask)),
+        "astrometry_fit_training_count": int(np.count_nonzero(fit_mask)),
+        "astrometry_fit_holdout_count": int(np.count_nonzero(holdout_mask)),
+        "astrometry_fit_holdout_indices": heldout_indices,
+        "astrometry_fit_holdout_obsids": [str(obs["obsid"][index]) for index in heldout_indices],
+        "astrometry_fit_holdout_stations": [str(obs["station"][index]) for index in heldout_indices],
         "astrometry_fit_retained_count": int(np.count_nonzero(fit_mask)),
-        "astrometry_fit_rejected_count": int(np.count_nonzero(~fit_mask)),
+        "astrometry_fit_rejected_count": int(np.count_nonzero(train_mask & ~fit_mask)),
+        "astrometry_fit_rejected_indices": rejected_indices,
+        "astrometry_fit_rejected_obsids": [str(obs["obsid"][index]) for index in rejected_indices],
+        "astrometry_fit_rejected_stations": [str(obs["station"][index]) for index in rejected_indices],
         "astrometry_arc_days": float(obs_jd[-1] - obs_jd[0]),
         "astrometry_first_jd_tdb": float(obs_jd[0]),
         "astrometry_last_jd_tdb": float(obs_jd[-1]),
-        "astrometry_fit_model": "robust_linearized_angular_least_squares_state_at_cutoff",
-        "astrometry_fit_initial_guess_source": "cutoff_horizons_state_optimizer_seed",
+        "astrometry_fit_epoch_jd_tdb": float(fit_epoch_jd),
+        "astrometry_forecast_cutoff_jd_tdb": float(cutoff_jd),
+        "astrometry_fit_epoch_to_cutoff_days": float(cutoff_jd - fit_epoch_jd),
+        "astrometry_fit_to_cutoff_propagation_status": fit_to_cutoff_status,
+        "astrometry_fit_model": "staged_robust_nbody_topocentric_angular_od_with_light_time_aberration_and_holdout_covariance_calibration",
+        "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
+        "astrometry_uses_horizons_seed": False,
+        "astrometry_fit_force_model": "same_nbody_force_model_as_forecast",
+        "astrometry_fit_solver": "staged_scipy_least_squares_differential_correction",
+        "astrometry_fit_stage_plan": stage_plan,
+        "astrometry_fit_stage_count": int(len(stage_plan)),
+        "astrometry_preforecast_gate_status": od_preforecast_gate_status,
+        "astrometry_preforecast_gate_passed": bool(od_preforecast_gate_passed),
+        "astrometry_preforecast_gate_fit_rms_limit_arcsec": float(od_gate_rms_limit_arcsec),
+        "astrometry_preforecast_gate_holdout_rms_limit_arcsec": float(od_gate_rms_limit_arcsec),
+        "astrometry_holdout_validation_status": "accepted" if od_holdout_gate_passed else "rejected",
+        "tier_c_forecast_trust_status": "accepted" if od_preforecast_gate_passed else "rejected-before-forecast-trust",
+        "astrometry_light_time_model": "iterative_first_order_retarded_position",
+        "astrometry_aberration_model": "first_order_observer_velocity_transverse_aberration",
+        "astrometry_observer_geometry_source": "precomputed_topocentric_observer_vectors_from_astrometry_csv",
+        "astrometry_observer_geometry_models": sorted({str(value) for value in obs["observer_geometry"] if str(value)}),
+        "astrometry_observer_velocity_source": str(obs["observer_velocity_source"]),
+        "astrometry_weighting_model": "reported_ADES_RMS_or_precision_with_catalog_date_floor",
+        "astrometry_weight_sigma_arcsec_median": float(np.median(sigma_arcsec)),
+        "astrometry_weight_sigma_arcsec_min": float(np.min(sigma_arcsec)),
+        "astrometry_station_count": station_count,
+        "astrometry_catalogs": sorted({str(value) for value in obs["astcat"] if str(value)}),
         "astrometry_outlier_rejection_limit_arcsec": float(rejection_limit),
         "astrometry_fit_success": bool(result.success),
         "astrometry_fit_status": int(result.status),
         "astrometry_fit_message": str(result.message),
         "astrometry_fit_cost": float(result.cost),
-        "astrometry_fit_rms_arcsec": float(np.sqrt(np.mean(retained_arcsec * retained_arcsec))),
-        "astrometry_fit_all_obs_rms_arcsec": float(np.sqrt(np.mean(angular_arcsec * angular_arcsec))),
+        "astrometry_fit_nfev": int(result.nfev),
+        "astrometry_fit_coarse_step_days": float(coarse_fit_step_days),
+        "astrometry_fit_integrator_method": str(fit_integrator_method),
+        "astrometry_forecast_integrator_method": str(integrator_method),
+        "astrometry_fit_coarse_rtol": float(coarse_fit_rtol),
+        "astrometry_fit_coarse_atol": float(coarse_fit_atol),
+        "astrometry_fit_polish_step_days": float(polish_fit_step_days),
+        "astrometry_fit_polish_rtol": float(polish_fit_rtol),
+        "astrometry_fit_polish_atol": float(polish_fit_atol),
+        "astrometry_fit_coarse_seed_evaluations": int(len(coarse_results)),
+        "astrometry_fit_coarse_best_cost": float(min((row[0] for row in coarse_results), default=float("nan"))),
+        "astrometry_fit_coarse_max_nfev": int(coarse_pass_nfev),
+        "astrometry_fit_short_stage_max_nfev": int(short_pass_nfev),
+        "astrometry_fit_multi_stage_max_nfev": int(multi_pass_nfev),
+        "astrometry_fit_final_refined_seed_count": int(final_refined_seed_count),
+        "astrometry_fit_final_max_nfev": int(final_pass_nfev),
+        "astrometry_fit_rms_arcsec": retained_rms_arcsec,
+        "astrometry_fit_all_obs_rms_arcsec": all_obs_rms_arcsec,
+        "astrometry_fit_holdout_rms_arcsec": holdout_rms_arcsec,
+        "astrometry_fit_holdout_normalized_rms": holdout_normalized_rms,
         "astrometry_fit_max_arcsec": float(np.max(np.abs(retained_arcsec))),
         "astrometry_fit_all_obs_max_arcsec": float(np.max(np.abs(angular_arcsec))),
         "astrometry_fit_condition_number": condition,
+        "astrometry_covariance_calibration_status": covariance_calibration_status,
+        "astrometry_covariance_inflation_factor": float(covariance_inflation),
+        "astrometry_fit_state_covariance_diag": fit_covariance_diag,
+        "astrometry_fit_state_covariance_matrix": fit_covariance_matrix,
+        "astrometry_fit_state_covariance_epoch_jd_tdb": float(fit_epoch_jd),
+        "astrometry_state_covariance_transition_status": covariance_transition_status,
+        "astrometry_state_covariance_transition_condition_number": covariance_transition_condition,
         "astrometry_state_covariance_diag": covariance_diag,
+        "astrometry_state_covariance_matrix": covariance_matrix,
+        "astrometry_state_covariance_epoch_jd_tdb": float(cutoff_jd),
+        "astrometry_state_covariance_units": "au,au,au,au_per_day,au_per_day,au_per_day",
     }
+    diagnostics.update(seed_diagnostics)
     acceptable_nonconverged = (
         int(result.status) == 0
         and math.isfinite(float(diagnostics["astrometry_fit_rms_arcsec"]))
-        and float(diagnostics["astrometry_fit_rms_arcsec"]) <= max(float(rejection_limit), 5.0)
+        and float(diagnostics["astrometry_fit_rms_arcsec"]) <= 5.0
     )
     diagnostics["astrometry_fit_accepted_despite_status"] = bool(acceptable_nonconverged)
-    if not bool(result.success) and not acceptable_nonconverged:
-        raise SourceError(f"Tier C astrometric initial-state fit failed: {result.message}")
-    return fit_state, diagnostics
+    diagnostics["astrometry_fit_failure_reason"] = "" if bool(result.success) or acceptable_nonconverged else str(result.message)
+    return cutoff_state, diagnostics
 
 
 def _fetch_planetary_perturbers(
@@ -4038,6 +5205,7 @@ def _fetch_planetary_perturbers(
             positions = states[:, :3]
             source = vectors.source.url
         out[body] = {
+            "jd_tdb": jd.copy(),
             "mu_au3_d2": float(spec["gm_m3_s2"]) * (SECONDS_PER_DAY * SECONDS_PER_DAY) / (AU_M**3),
             "positions_au": positions,
             "velocities_au_d": states[:, 3:6],
@@ -4118,15 +5286,24 @@ def _integrate_cascade_dynamics(
         if 0 < idx < len(jd_arr):
             reset_indices.add(idx)
 
+    perturber_runtime: dict[str, dict[str, Any]] = {}
+    for name, body in perturbers.items():
+        body_jd = body.get("jd_tdb", jd_arr)
+        perturber_runtime[str(name)] = {
+            "mu": float(body["mu_au3_d2"]),
+            "position": _make_vector_interpolator(body_jd, body["positions_au"]),
+            "velocity": _make_vector_interpolator(body_jd, body["velocities_au_d"]),
+        }
+    sun_runtime = perturber_runtime.get("sun")
+
     def rhs(t_jd: float, y: Any) -> Any:
         r = np.asarray(y[:3], dtype=float)
         v = np.asarray(y[3:], dtype=float)
         if frame == "barycentric":
             acc = np.zeros(3, dtype=float)
-            sun = perturbers.get("sun")
-            if sun is not None:
-                r_sun = _interp_vector(jd_arr, sun["positions_au"], t_jd)
-                v_sun = _interp_vector(jd_arr, sun["velocities_au_d"], t_jd)
+            if sun_runtime is not None:
+                r_sun = sun_runtime["position"](t_jd)
+                v_sun = sun_runtime["velocity"](t_jd)
             else:
                 r_sun = np.zeros(3, dtype=float)
                 v_sun = np.zeros(3, dtype=float)
@@ -4138,15 +5315,15 @@ def _integrate_cascade_dynamics(
             cascade_r = r
             cascade_v = v
 
-        for body in perturbers.values():
-            r_body = _interp_vector(jd_arr, body["positions_au"], t_jd)
+        for body_runtime in perturber_runtime.values():
+            r_body = body_runtime["position"](t_jd)
             rel = r_body - r
             rel_norm = max(float(np.linalg.norm(rel)), 1e-300)
             if frame == "barycentric":
-                acc += float(body["mu_au3_d2"]) * rel / (rel_norm**3)
+                acc += body_runtime["mu"] * rel / (rel_norm**3)
             else:
                 body_norm = max(float(np.linalg.norm(r_body)), 1e-300)
-                acc += float(body["mu_au3_d2"]) * (rel / (rel_norm**3) - r_body / (body_norm**3))
+                acc += body_runtime["mu"] * (rel / (rel_norm**3) - r_body / (body_norm**3))
         if include_relativity:
             acc += _solar_relativistic_correction_au_d2(cascade_r, cascade_v, mu_sun)
         if include_standard_nongrav:
@@ -4156,9 +5333,9 @@ def _integrate_cascade_dynamics(
         return np.concatenate([v, acc])
 
     def cascade_relative_state(t_jd: float, y: Any) -> tuple[Any, Any]:
-        if frame == "barycentric" and "sun" in perturbers:
-            sun_pos = _interp_vector(jd_arr, perturbers["sun"]["positions_au"], t_jd)
-            sun_vel = _interp_vector(jd_arr, perturbers["sun"]["velocities_au_d"], t_jd)
+        if frame == "barycentric" and sun_runtime is not None:
+            sun_pos = sun_runtime["position"](t_jd)
+            sun_vel = sun_runtime["velocity"](t_jd)
             return np.asarray(y[:3], dtype=float) - sun_pos, np.asarray(y[3:], dtype=float) - sun_vel
         return np.asarray(y[:3], dtype=float), np.asarray(y[3:], dtype=float)
 
@@ -4254,6 +5431,152 @@ def _integrate_cascade_dynamics(
         "phase_acceleration_au_d2_max": float(np.max(phase_norms)) if phase_norms else 0.0,
     }
     return state, diagnostics
+
+
+def _write_od_covariance_forecast(
+    output_dir: Path,
+    neo: NEOObject,
+    hypothesis: HypothesisTerms,
+    jd: Any,
+    initial_state_au_d: Any,
+    state_covariance: Any,
+    earth_for_distance: Any,
+    nominal_distance_au: Any,
+    meta: dict[str, Any],
+    perturbers: dict[str, dict[str, Any]],
+    frame: str,
+    weights: tuple[float, float, float],
+    max_step_days: float,
+    phase_warp_gain: float,
+    cascade_accel_au_d2: float | None,
+    integrator_method: str,
+    integrator_rtol: float,
+    integrator_atol: float,
+    include_relativity: bool,
+    include_standard_nongrav: bool,
+    anchor_rows: list[dict[str, Any]],
+    sample_count: int,
+    numerical_diagnostics: dict[str, Any],
+) -> list[str]:
+    import csv
+    import numpy as np
+
+    table_paths: list[str] = []
+    if int(sample_count) <= 0:
+        numerical_diagnostics["od_covariance_forecast_status"] = "skipped-zero-uncertainty-samples"
+        return table_paths
+    cov = np.asarray(state_covariance, dtype=float)
+    if cov.shape != (6, 6) or not np.all(np.isfinite(cov)):
+        numerical_diagnostics["od_covariance_forecast_status"] = "skipped-no-finite-state-covariance"
+        return table_paths
+
+    cov = 0.5 * (cov + cov.T)
+    try:
+        eigval, eigvec = np.linalg.eigh(cov)
+    except Exception as exc:
+        numerical_diagnostics["od_covariance_forecast_status"] = f"skipped-covariance-eigendecomposition-failed: {exc}"
+        return table_paths
+    positive = np.where(np.isfinite(eigval) & (eigval > 0.0))[0]
+    if len(positive) == 0:
+        numerical_diagnostics["od_covariance_forecast_status"] = "skipped-no-positive-covariance-modes"
+        return table_paths
+
+    ordered = positive[np.argsort(eigval[positive])[::-1]]
+    mode_count = min(6, len(ordered), max(1, (int(sample_count) - 1) // 2 if int(sample_count) > 1 else 1))
+    nominal = np.asarray(initial_state_au_d, dtype=float)
+    sigma_points = [nominal]
+    sigma_scale = math.sqrt(float(mode_count))
+    for idx in ordered[:mode_count]:
+        step = eigvec[:, idx] * math.sqrt(max(float(eigval[idx]), 0.0)) * sigma_scale
+        sigma_points.append(nominal + step)
+        sigma_points.append(nominal - step)
+
+    jd_arr = np.asarray(jd, dtype=float)
+    earth = np.asarray(earth_for_distance, dtype=float)
+    distances: list[Any] = []
+    failed = 0
+    for point in sigma_points:
+        try:
+            reference = np.repeat(np.asarray(point, dtype=float).reshape(1, 6), len(jd_arr), axis=0)
+            state, _ = _integrate_cascade_dynamics(
+                neo,
+                hypothesis,
+                jd_arr,
+                point,
+                reference,
+                perturbers,
+                frame,
+                weights,
+                max_step_days,
+                phase_warp_gain,
+                cascade_accel_au_d2,
+                integrator_method,
+                integrator_rtol,
+                integrator_atol,
+                0.0,
+                [],
+                include_relativity,
+                include_standard_nongrav,
+            )
+            geo = np.asarray(state[:, :3], dtype=float) - earth
+            distances.append(np.linalg.norm(geo, axis=1) * AU_KM)
+        except Exception:
+            failed += 1
+    if len(distances) < 2:
+        numerical_diagnostics["od_covariance_forecast_status"] = "skipped-too-few-successful-sigma-points"
+        numerical_diagnostics["od_covariance_failed_sigma_points"] = int(failed)
+        return table_paths
+
+    dist = np.asarray(distances, dtype=float)
+    q05, q16, q50, q84, q95 = np.quantile(dist, [0.05, 0.16, 0.5, 0.84, 0.95], axis=0)
+    width90 = q95 - q05
+    validation_mask = np.asarray(meta.get("forecast_validation_mask", np.ones(len(jd_arr), dtype=bool)), dtype=bool)
+    nominal_km = np.asarray(nominal_distance_au, dtype=float) * AU_KM
+    calendar = list(meta.get("calendar", ["" for _ in range(len(jd_arr))]))
+    max_rows = 512
+    stride = max(1, int(math.ceil(len(jd_arr) / max_rows)))
+    rows: list[dict[str, Any]] = []
+    for i in range(0, len(jd_arr), stride):
+        rows.append(
+            {
+                "jd_tdb": float(jd_arr[i]),
+                "calendar_tdb": str(calendar[i]),
+                "forecast_validation_sample": bool(validation_mask[i]),
+                "nominal_integrated_distance_km": float(nominal_km[i]),
+                "od_covariance_p05_km": float(q05[i]),
+                "od_covariance_p16_km": float(q16[i]),
+                "od_covariance_p50_km": float(q50[i]),
+                "od_covariance_p84_km": float(q84[i]),
+                "od_covariance_p95_km": float(q95[i]),
+                "od_covariance_width90_km": float(width90[i]),
+                "sigma_point_count": int(len(distances)),
+            }
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    table_path = output_dir / "table_tier_c_od_covariance_forecast.csv"
+    with table_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    table_paths.append(str(table_path))
+
+    val_width = width90[validation_mask] if np.any(validation_mask) else width90
+    numerical_diagnostics["od_covariance_forecast_status"] = "ok"
+    numerical_diagnostics["od_covariance_sigma_point_count"] = int(len(distances))
+    numerical_diagnostics["od_covariance_failed_sigma_points"] = int(failed)
+    numerical_diagnostics["od_covariance_mode_count"] = int(mode_count)
+    numerical_diagnostics["od_covariance_width90_km_median_validation"] = float(np.median(val_width))
+    numerical_diagnostics["od_covariance_width90_km_max_validation"] = float(np.max(val_width))
+    if anchor_rows:
+        nearest_anchor = min(anchor_rows, key=lambda row: float(row["cad_distance_km"]))
+        cad_jd = float(nearest_anchor["cad_jd_tdb"])
+        cad_distances = np.asarray(
+            [np.interp(cad_jd, jd_arr, clone_distance) for clone_distance in dist],
+            dtype=float,
+        )
+        cad_q05, cad_q95 = np.quantile(cad_distances, [0.05, 0.95])
+        numerical_diagnostics["nearest_cad_od_covariance_width90_km"] = float(cad_q95 - cad_q05)
+    return table_paths
 
 
 def _write_dynamics_tables(
@@ -4823,6 +6146,12 @@ def run_dynamical_propagation(
     forecast_tier: str = "auto",
     astrometry_csv: Path | None = None,
     astrometry_min_observations: int = 6,
+    astrometry_max_fit_observations: int = 0,
+    astrometry_seed_candidates: int = 16,
+    astrometry_fit_max_nfev: int = 300,
+    astrometry_holdout_observations: int = 0,
+    astrometry_max_arc_days: float = 0.0,
+    astrometry_start_date: str | None = None,
     include_relativity: bool = True,
     include_standard_nongrav: bool = True,
 ) -> DynamicalPropagationReport:
@@ -4948,18 +6277,36 @@ def run_dynamical_propagation(
     initial_state_diagnostics: dict[str, Any] = {}
     if effective_tier in {"B", "C"}:
         forecast_origin_jd = float(jd[forecast_start_idx])
-        cutoff_guess = np.asarray(reference_state[forecast_start_idx], dtype=float)
         if effective_tier == "C":
             initial_state, fit_diag = _fit_pre_cutoff_astrometric_state(
                 Path(str(astrometry_csv)),
                 forecast_origin_jd,
-                cutoff_guess,
                 int(astrometry_min_observations),
+                neo,
+                hypothesis,
+                perturbers,
+                frame,
+                weights,
+                integrator_max_step_days,
+                phase_warp_gain,
+                cascade_accel_au_d2,
+                integrator_method,
+                integrator_rtol,
+                integrator_atol,
+                include_relativity,
+                include_standard_nongrav,
+                astrometry_max_fit_observations,
+                astrometry_seed_candidates,
+                astrometry_fit_max_nfev,
+                astrometry_holdout_observations,
+                _iso_date_to_jd(astrometry_start_date) if astrometry_start_date else None,
+                astrometry_max_arc_days,
             )
             initial_state_source = "pre_cutoff_astrometry_fit"
-            state_estimation_method = "angular_least_squares_from_pre_cutoff_astrometry_with_horizons_seed"
+            state_estimation_method = "nbody_topocentric_angular_od_from_pre_cutoff_astrometry_observation_only_seed"
             initial_state_diagnostics.update(fit_diag)
         else:
+            cutoff_guess = np.asarray(reference_state[forecast_start_idx], dtype=float)
             initial_state = cutoff_guess
             initial_state_source = "pre_cutoff_horizons_state"
             state_estimation_method = "last_pre_cutoff_horizons_derived_state_at_cutoff"
@@ -4973,6 +6320,8 @@ def run_dynamical_propagation(
         meta = _slice_time_meta(meta, forecast_start_idx)
         meta["dynamics_earth_au"] = earth_for_distance
         for body in perturbers.values():
+            if "jd_tdb" in body:
+                body["jd_tdb"] = np.asarray(body["jd_tdb"], dtype=float)[forecast_start_idx:]
             body["positions_au"] = np.asarray(body["positions_au"], dtype=float)[forecast_start_idx:]
             body["velocities_au_d"] = np.asarray(body["velocities_au_d"], dtype=float)[forecast_start_idx:]
         validation_start_jd = validation_start_jd_requested
@@ -5047,7 +6396,10 @@ def run_dynamical_propagation(
         forecast_protocol = "pre_cutoff_astrometry_fit_forecast"
         future_object_state_use = "validation_only"
         tier_purpose = "tests astrometry-derived initial-state forecast ability"
-        trust_claim = "closest available protocol to independent forecasting"
+        if initial_state_diagnostics.get("astrometry_preforecast_gate_passed") is True:
+            trust_claim = "pending Tier C forecast gates"
+        else:
+            trust_claim = "not forecast evidence; astrometry holdout gate rejected"
     elif refresh_count <= 0.0:
         prediction_mode = "single_arc_predictor"
         forecast_protocol = "full_arc_single_state_validation"
@@ -5124,6 +6476,9 @@ def run_dynamical_propagation(
         )
 
     scored_anchor_rows = [row for row in anchor_rows if bool(row.get("in_forecast_validation_window", True))]
+    dyn_diag["cad_anchor_count"] = int(len(anchor_rows))
+    dyn_diag["cad_anchor_scored_count"] = int(len(scored_anchor_rows))
+    dyn_diag["cad_anchor_gate_applicability"] = "required_when_cad_anchors_exist" if scored_anchor_rows else "not_applicable_no_scored_cad_anchors"
     if scored_anchor_rows:
         cad_residuals = np.asarray([row["integrated_minus_cad_km"] for row in scored_anchor_rows], dtype=float)
         dyn_diag["cad_anchor_integrated_rmse_km"] = float(np.sqrt(np.mean(cad_residuals * cad_residuals)))
@@ -5134,7 +6489,118 @@ def run_dynamical_propagation(
     else:
         cad_error = None
 
+    if effective_tier == "C":
+        forecast_rmse_limit_km = 500_000.0
+        cad_anchor_rmse_limit_km = 25_000.0
+        nearest_cad_error_limit_km = 5_000.0
+        sensitivity_rmse_limit = 0.15
+        sensitivity_cad_limit = 0.10
+
+        preforecast_passed = bool(dyn_diag.get("astrometry_preforecast_gate_passed") is True)
+        forecast_rmse_passed = bool(math.isfinite(rmse_km) and rmse_km <= forecast_rmse_limit_km)
+        cad_anchor_rmse = dyn_diag.get("cad_anchor_integrated_rmse_km")
+        cad_anchor_gate_passed = (
+            True
+            if not scored_anchor_rows
+            else bool(
+                cad_anchor_rmse is not None
+                and math.isfinite(float(cad_anchor_rmse))
+                and float(cad_anchor_rmse) <= cad_anchor_rmse_limit_km
+            )
+        )
+        nearest_cad_gate_passed = (
+            True
+            if cad_error is None
+            else bool(math.isfinite(float(cad_error)) and abs(float(cad_error)) <= nearest_cad_error_limit_km)
+        )
+        sensitivity_rmse = dyn_diag.get("sensitivity_rmse_relative_drift")
+        sensitivity_cad = dyn_diag.get("sensitivity_cad_anchor_rmse_relative_drift")
+        sensitivity_rmse_passed = bool(
+            sensitivity_rmse is not None and math.isfinite(float(sensitivity_rmse)) and float(sensitivity_rmse) <= sensitivity_rmse_limit
+        )
+        sensitivity_cad_passed = (
+            True
+            if not scored_anchor_rows
+            else bool(sensitivity_cad is not None and math.isfinite(float(sensitivity_cad)) and float(sensitivity_cad) <= sensitivity_cad_limit)
+        )
+
+        dyn_diag["tier_c_forecast_rmse_limit_km"] = float(forecast_rmse_limit_km)
+        dyn_diag["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_passed else "rejected"
+        dyn_diag["tier_c_cad_anchor_rmse_limit_km"] = float(cad_anchor_rmse_limit_km)
+        dyn_diag["tier_c_cad_anchor_gate_status"] = (
+            "not_applicable_no_scored_cad_anchors"
+            if not scored_anchor_rows
+            else "accepted"
+            if cad_anchor_gate_passed
+            else "rejected"
+        )
+        dyn_diag["tier_c_nearest_cad_error_limit_km"] = float(nearest_cad_error_limit_km)
+        dyn_diag["tier_c_nearest_cad_gate_status"] = (
+            "not_applicable_no_scored_cad_anchors"
+            if cad_error is None
+            else "accepted"
+            if nearest_cad_gate_passed
+            else "rejected"
+        )
+        dyn_diag["tier_c_sensitivity_rmse_gate_status"] = "accepted" if sensitivity_rmse_passed else "missing-or-rejected"
+        dyn_diag["tier_c_sensitivity_cad_anchor_gate_status"] = (
+            "not_applicable_no_scored_cad_anchors"
+            if not scored_anchor_rows
+            else "accepted"
+            if sensitivity_cad_passed
+            else "missing-or-rejected"
+        )
+        gate_failures = []
+        if not preforecast_passed:
+            gate_failures.append("astrometry preforecast")
+        if not forecast_rmse_passed:
+            gate_failures.append("global forecast RMSE")
+        if not cad_anchor_gate_passed:
+            gate_failures.append("CAD-anchor RMSE")
+        if not nearest_cad_gate_passed:
+            gate_failures.append("nearest-CAD error")
+        if not sensitivity_rmse_passed:
+            gate_failures.append("sensitivity RMSE drift")
+        if not sensitivity_cad_passed:
+            gate_failures.append("sensitivity CAD-anchor drift")
+        dyn_diag["tier_c_forecast_gate_failures"] = gate_failures
+        all_trust_gates_passed = not gate_failures
+        dyn_diag["tier_c_forecast_trust_status"] = "accepted" if all_trust_gates_passed else "rejected-forecast-gates"
+        if all_trust_gates_passed:
+            trust_claim = "independent-style forecast after astrometry, forecast, CAD, and sensitivity gates"
+        else:
+            trust_claim = "not forecast evidence; Tier C gate rejected: " + ", ".join(gate_failures)
+        dyn_diag["trust_claim"] = trust_claim
+
     table_paths = _write_dynamics_tables(output_dir, meta, integrated_state, integrated_dist_au, residual_km, anchor_rows)
+    if effective_tier == "C":
+        table_paths.extend(
+            _write_od_covariance_forecast(
+                output_dir,
+                neo,
+                hypothesis,
+                jd,
+                initial_state,
+                dyn_diag.get("astrometry_state_covariance_matrix"),
+                earth_for_distance,
+                integrated_dist_au,
+                meta,
+                perturbers,
+                frame,
+                weights,
+                integrator_max_step_days,
+                phase_warp_gain,
+                cascade_accel_au_d2,
+                integrator_method,
+                integrator_rtol,
+                integrator_atol,
+                include_relativity,
+                include_standard_nongrav,
+                anchor_rows,
+                uncertainty_samples,
+                dyn_diag,
+            )
+        )
     uncertainty_table_paths, uncertainty_figures, uncertainty_publication_assets = _write_uncertainty_propagation(
         output_dir,
         neo,
@@ -5192,10 +6658,10 @@ def run_dynamical_propagation(
             "Default dynamics mode is a single-arc predictor with no osculating refreshes; if refresh options are enabled, Horizons state vectors are used at declared segment/reset boundaries for controlled reconstruction, not operational forecasting.",
             "Tier A reconstruction uses future Horizons state refreshes and must not be reported as forecast evidence.",
             "Tier B starts at a declared cutoff using only the pre-cutoff Horizons-derived object state; future Horizons object vectors are validation labels, not propagation inputs.",
-            "Tier C starts at a declared cutoff using a pre-cutoff astrometry CSV angular least-squares state fit; the Horizons cutoff state is used as the optimizer seed, so this is a stronger independent-style test but still not a replacement for professional orbit determination.",
+            "Tier C starts at a declared cutoff using a pre-cutoff astrometry CSV N-body topocentric angular OD fit with observation-only range-grid seeding, light-time correction, first-order observer-velocity aberration, and held-out residual covariance calibration.",
             "The cascade acceleration magnitude is source-backed by SBDB non-gravitational A1/A2 terms unless explicitly supplied by the user.",
             "The GI_N/OI_N cascade and phasing terms remain hypothesis-driven perturbations and are not an accepted replacement for JPL force modeling or orbit determination.",
-            "The integrator starts from a Horizons state vector, so it is a challenger dynamics experiment rather than an independent astrometric orbit solution.",
+            "Tier C no longer uses a Horizons asteroid state as the optimizer seed; strict trust still depends on passing the full multi-NEO hard-threshold benchmark suite.",
         ],
     )
 
@@ -7259,6 +8725,7 @@ def run_ml_surrogate(
 
 def build_standard_assessment(neo: NEOObject) -> StandardAssessment:
     nearest = _nearest_approach(neo.close_approaches)
+    cad_unavailable = any("Close Approach Data API (unavailable)" in source.name for source in neo.sources)
     h = neo.physical.absolute_magnitude_h
     moid = neo.elements.moid_au
     pha_by_rule = None
@@ -7271,7 +8738,9 @@ def build_standard_assessment(neo: NEOObject) -> StandardAssessment:
     ]
     if neo.sentry.raw_status == "removed":
         notes.append(f"Sentry reports this object was removed on {neo.sentry.removed_date}.")
-    if nearest:
+    if cad_unavailable:
+        notes.append("CAD close-approach API was unavailable for this run; CAD overlays and CAD-anchor gates are marked unavailable.")
+    elif nearest:
         notes.append(
             f"Nearest listed Earth approach in requested window: {nearest.calendar_date_tdb}, "
             f"{nearest.distance_au:.15g} au, v_rel={nearest.v_rel_km_s} km/s."
@@ -7507,6 +8976,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--forecast-tier", default="auto", choices=["auto", "A", "B", "C"], help="Forecast protocol tier: A=reconstruction, B=pre-cutoff Horizons forecast, C=pre-cutoff astrometry fit forecast.")
     parser.add_argument("--astrometry-csv", type=Path, default=None, help="Tier C CSV with pre-cutoff jd_tdb/date_tdb, ra_deg, dec_deg, and observer XYZ columns in the selected dynamics frame.")
     parser.add_argument("--astrometry-min-observations", type=int, default=6, help="Minimum pre-cutoff angular observations required for Tier C fitting.")
+    parser.add_argument("--astrometry-max-fit-observations", type=int, default=0, help="Optional cap on evenly spaced pre-cutoff astrometry rows used by the Tier C OD fit; 0 uses all rows.")
+    parser.add_argument("--astrometry-seed-candidates", type=int, default=16, help="Maximum observation-only range-grid seed candidates used for Tier C multistart OD.")
+    parser.add_argument("--astrometry-fit-max-nfev", type=int, default=300, help="Maximum function evaluations per Tier C least-squares seed.")
+    parser.add_argument("--astrometry-holdout-observations", type=int, default=0, help="Optional fixed count of pre-cutoff astrometry rows held out for Tier C covariance calibration; 0 uses the default cadence-based holdout.")
+    parser.add_argument("--astrometry-max-arc-days", type=float, default=0.0, help="Reject Tier C OD when fewer than the minimum rows fall within this many days of the latest pre-cutoff astrometry row; 0 disables the recent-arc guard.")
+    parser.add_argument("--astrometry-start-date", default=None, help="Optional earliest astrometry date admitted to the Tier C pre-cutoff fit.")
     parser.add_argument("--no-solar-relativity", action="store_true", help="Disable solar 1PN relativistic acceleration in the dynamics branch.")
     parser.add_argument("--no-standard-nongrav", action="store_true", help="Disable standard SBDB A1/A2 radial-transverse non-gravitational acceleration.")
     parser.add_argument("--phase-warp-gain", type=float, default=1.0, help="Multiplier for Neo/gravity phasing: RK4 applies a bounded position warp; DOP853 applies continuous acceleration modulation.")
@@ -7556,6 +9031,12 @@ def main(argv: list[str] | None = None) -> int:
                 forecast_tier=args.forecast_tier,
                 astrometry_csv=args.astrometry_csv,
                 astrometry_min_observations=args.astrometry_min_observations,
+                astrometry_max_fit_observations=args.astrometry_max_fit_observations,
+                astrometry_seed_candidates=args.astrometry_seed_candidates,
+                astrometry_fit_max_nfev=args.astrometry_fit_max_nfev,
+                astrometry_holdout_observations=args.astrometry_holdout_observations,
+                astrometry_max_arc_days=args.astrometry_max_arc_days,
+                astrometry_start_date=args.astrometry_start_date,
                 include_relativity=not args.no_solar_relativity,
                 include_standard_nongrav=not args.no_standard_nongrav,
             )
