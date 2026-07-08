@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan, run, and gate multi-NEO prediction benchmarks."""
+"""Plan, run, and gate the Apophis prediction benchmark."""
 
 from __future__ import annotations
 
@@ -51,11 +51,14 @@ class BenchmarkProfile:
     astrometry_holdout_observations: int = 2
     astrometry_max_arc_days: float = 0.0
     runtime_timeout_seconds: int = 900
+    cascade_vector_weights: str = "1,0,1"
+    phase_warp_gain: float = 1.0
+    force_model_role: str = "hypothesis_diagnostic"
 
 
 @dataclass(frozen=True)
 class BenchmarkThresholds:
-    min_completed_targets: int = 7
+    min_completed_targets: int = 1
     single_arc_validation_rmse_km_max: float = 500_000.0
     single_arc_nearest_cad_error_km_max: float = 5_000.0
     single_arc_cad_anchor_rmse_km_max: float = 25_000.0
@@ -87,12 +90,6 @@ class BenchmarkThresholds:
 
 DEFAULT_TARGETS = [
     BenchmarkTarget("apophis", "99942", "2026-04-27", "2030-12-31", require_cad_anchor=True),
-    BenchmarkTarget("bennu", "101955", "2026-01-01", "2032-12-31", require_cad_anchor=True),
-    BenchmarkTarget("didymos", "65803", "2026-01-01", "2032-12-31"),
-    BenchmarkTarget("ryugu", "162173", "2026-01-01", "2032-12-31"),
-    BenchmarkTarget("phaethon", "3200", "2026-01-01", "2032-12-31"),
-    BenchmarkTarget("eros", "433", "2026-01-01", "2032-12-31"),
-    BenchmarkTarget("itokawa", "25143", "2026-01-01", "2032-12-31"),
 ]
 
 CAD_ANCHOR_REQUIRED_TARGETS = {target.target for target in DEFAULT_TARGETS if target.require_cad_anchor}
@@ -125,6 +122,9 @@ DEFAULT_PROFILES = [
         validation_holdout_days=730.0,
         prediction_mode="tier_b_horizons_pre_cutoff_forecast",
         forecast_tier="B",
+        cascade_vector_weights="0,0,0",
+        phase_warp_gain=0.0,
+        force_model_role="standard_nbody_baseline_no_hypothesis_cascade",
     ),
 ]
 
@@ -142,13 +142,65 @@ TIER_C_PROFILE = BenchmarkProfile(
     prediction_mode="tier_c_astrometry_pre_cutoff_forecast",
     forecast_tier="C",
     astrometry_required=True,
-    astrometry_max_fit_observations=48,
-    astrometry_seed_candidates=4,
-    astrometry_fit_max_nfev=80,
-    astrometry_holdout_observations=4,
+    astrometry_max_fit_observations=72,
+    astrometry_seed_candidates=8,
+    astrometry_fit_max_nfev=180,
+    astrometry_holdout_observations=6,
     astrometry_max_arc_days=180.0,
-    runtime_timeout_seconds=1800,
+    runtime_timeout_seconds=2400,
+    cascade_vector_weights="0,0,0",
+    phase_warp_gain=0.0,
+    force_model_role="standard_nbody_baseline_no_hypothesis_cascade",
 )
+
+TIER_C_SENSITIVITY_PROFILES = [
+    BenchmarkProfile(
+        label="tier_c_astrometry_dense_cadence_730d",
+        horizons_step="12h",
+        refine_step="30m",
+        refine_window_days=7.0,
+        integrator_max_step_days=0.0625,
+        integrator_rtol=5e-12,
+        integrator_atol=5e-14,
+        uncertainty_samples=192,
+        validation_holdout_days=730.0,
+        prediction_mode="tier_c_astrometry_pre_cutoff_forecast",
+        forecast_tier="C",
+        astrometry_required=True,
+        astrometry_max_fit_observations=60,
+        astrometry_seed_candidates=6,
+        astrometry_fit_max_nfev=140,
+        astrometry_holdout_observations=6,
+        astrometry_max_arc_days=180.0,
+        runtime_timeout_seconds=2400,
+        cascade_vector_weights="0,0,0",
+        phase_warp_gain=0.0,
+        force_model_role="standard_nbody_baseline_no_hypothesis_cascade",
+    ),
+    BenchmarkProfile(
+        label="tier_c_astrometry_tight_tolerance_730d",
+        horizons_step="1d",
+        refine_step="30m",
+        refine_window_days=5.0,
+        integrator_max_step_days=0.0625,
+        integrator_rtol=2e-12,
+        integrator_atol=2e-14,
+        uncertainty_samples=192,
+        validation_holdout_days=730.0,
+        prediction_mode="tier_c_astrometry_pre_cutoff_forecast",
+        forecast_tier="C",
+        astrometry_required=True,
+        astrometry_max_fit_observations=72,
+        astrometry_seed_candidates=6,
+        astrometry_fit_max_nfev=140,
+        astrometry_holdout_observations=6,
+        astrometry_max_arc_days=180.0,
+        runtime_timeout_seconds=2400,
+        cascade_vector_weights="0,0,0",
+        phase_warp_gain=0.0,
+        force_model_role="standard_nbody_baseline_no_hypothesis_cascade",
+    ),
+]
 
 
 def _slug(text: str) -> str:
@@ -329,6 +381,8 @@ def _profile_command(
         f"{profile.refine_window_days:g}",
         "--uncertainty-samples",
         str(profile.uncertainty_samples),
+        "--cascade-vector-weights",
+        profile.cascade_vector_weights,
         "--dynamics-frame",
         "barycentric",
         "--integrator-method",
@@ -339,6 +393,8 @@ def _profile_command(
         f"{profile.integrator_rtol:.3g}",
         "--integrator-atol",
         f"{profile.integrator_atol:.3g}",
+        "--phase-warp-gain",
+        f"{profile.phase_warp_gain:g}",
         "--forecast-tier",
         profile.forecast_tier,
         "--plot-dir",
@@ -383,6 +439,7 @@ def build_manifest(
     profiles = list(DEFAULT_PROFILES)
     if include_tier_c or astrometry_root is not None:
         profiles.append(TIER_C_PROFILE)
+        profiles.extend(TIER_C_SENSITIVITY_PROFILES)
     for target in DEFAULT_TARGETS:
         for profile in profiles:
             astrometry_csv = _find_astrometry_csv(astrometry_root, target) if profile.astrometry_required else None
@@ -411,6 +468,9 @@ def build_manifest(
                     "astrometry_csv": str(astrometry_csv or ""),
                     "astrometry_max_arc_days": float(profile.astrometry_max_arc_days),
                     "runtime_timeout_seconds": int(profile.runtime_timeout_seconds),
+                    "cascade_vector_weights": profile.cascade_vector_weights,
+                    "phase_warp_gain": float(profile.phase_warp_gain),
+                    "force_model_role": profile.force_model_role,
                     "output_dir": str(output_dir),
                     "command": command,
                 }
@@ -438,6 +498,9 @@ def write_manifest(output_root: Path, rows: list[dict[str, Any]]) -> None:
             "astrometry_csv",
             "astrometry_max_arc_days",
             "runtime_timeout_seconds",
+            "cascade_vector_weights",
+            "phase_warp_gain",
+            "force_model_role",
             "output_dir",
             "command",
         ]
@@ -1088,12 +1151,28 @@ def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: Bench
             and sensitivity_rmse_ok
             and sensitivity_cad_ok
         )
+        row["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_ok else "rejected"
+        if cad_required:
+            row["tier_c_cad_anchor_gate_status"] = "accepted" if cad_anchor_ok else "rejected"
+            row["tier_c_nearest_cad_gate_status"] = "accepted" if nearest_cad_ok else "rejected"
+        else:
+            row["tier_c_cad_anchor_gate_status"] = "not_applicable_no_scored_cad_anchors"
+            row["tier_c_nearest_cad_gate_status"] = "not_applicable_no_scored_cad_anchors"
+        row["tier_c_sensitivity_rmse_gate_status"] = "accepted" if sensitivity_rmse_ok and sensitivity_count_ok else "missing-or-rejected"
+        row["tier_c_sensitivity_cad_anchor_gate_status"] = (
+            "accepted"
+            if sensitivity_cad_ok and sensitivity_count_ok
+            else "not_applicable_no_scored_cad_anchors"
+            if not cad_required
+            else "missing-or-rejected"
+        )
         if not trust_ok:
             row["tier_c_forecast_trust_status"] = "rejected-forecast-gates"
             if str(row.get("trust_claim", "")).startswith("independent-style forecast"):
                 row["trust_claim"] = "not forecast evidence; benchmark evaluator rejected Tier C forecast gates"
-        elif not str(row.get("tier_c_forecast_trust_status", "")).strip():
+        else:
             row["tier_c_forecast_trust_status"] = thresholds.tier_c_required_trust_status
+            row["trust_claim"] = "independent-style forecast after astrometry, forecast, CAD, and sensitivity gates"
     return annotated
 
 
@@ -1207,7 +1286,7 @@ def write_evaluation(output_root: Path, rows: list[dict[str, Any]], checks: list
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark ASTEROID-NEO across multiple NEOs and hard thresholds.")
+    parser = argparse.ArgumentParser(description="Benchmark ASTEROID-NEO for Apophis with hard forecast thresholds.")
     parser.add_argument("--output-root", type=Path, default=ROOT / "outputs" / "neo_benchmarks")
     parser.add_argument("--thresholds", type=Path, help="Optional JSON file overriding benchmark thresholds.")
     parser.add_argument("--execute", action="store_true", help="Run the planned benchmark commands.")

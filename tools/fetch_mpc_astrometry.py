@@ -306,7 +306,7 @@ def build_tier_c_csv(
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fetch real MPC astrometry for Tier C forecasts.")
-    parser.add_argument("--target", required=True, help="MPC designation/name, e.g. 99942 or 101955.")
+    parser.add_argument("--target", required=True, help="MPC designation/name, e.g. 99942.")
     parser.add_argument("--cutoff-date", required=True, help="Forecast cutoff date YYYY-MM-DD.")
     parser.add_argument("--output", type=Path, required=True, help="Tier C CSV output path.")
     parser.add_argument("--dynamics-frame", choices=["barycentric", "heliocentric"], default="barycentric")

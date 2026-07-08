@@ -47,6 +47,7 @@ C_M_S = 299_792_458.0
 AU_KM = AU_M / 1000.0
 SECONDS_PER_DAY = 86_400.0
 J2000_OBLIQUITY_RAD = math.radians(23.439291111)
+ARCSEC_PER_RAD = 206_264.80624709636
 
 SBDB_API = "https://ssd-api.jpl.nasa.gov/sbdb.api"
 CAD_API = "https://ssd-api.jpl.nasa.gov/cad.api"
@@ -194,6 +195,22 @@ TABLE_SCHEMAS: dict[str, set[str]] = {
         "od_covariance_p95_km",
         "od_covariance_width90_km",
         "sigma_point_count",
+    },
+    "table_tier_c_astrometry_residuals.csv": {
+        "jd_tdb",
+        "obsid",
+        "station",
+        "astcat",
+        "fit_role",
+        "sigma_arcsec",
+        "residual_arcsec",
+        "residual_east_arcsec",
+        "residual_north_arcsec",
+        "light_time_days",
+        "topocentric_range_au",
+        "retained_for_fit",
+        "held_out",
+        "rejected",
     },
     "table_dynamical_integrator_timeseries.csv": {
         "jd_tdb",
@@ -3665,9 +3682,6 @@ def _parse_vector_weights(text: str) -> tuple[float, float, float]:
         weights = tuple(float(part) for part in parts)
     except ValueError as exc:
         raise SourceError("cascade vector weights must be numeric") from exc
-    norm = math.sqrt(sum(value * value for value in weights))
-    if norm <= 0.0:
-        raise SourceError("cascade vector weights cannot all be zero")
     return weights  # type: ignore[return-value]
 
 
@@ -3956,6 +3970,22 @@ def _equatorial_to_ecliptic(vector: Iterable[float]) -> list[float]:
     ce = math.cos(J2000_OBLIQUITY_RAD)
     se = math.sin(J2000_OBLIQUITY_RAD)
     return [x, ce * y + se * z, -se * y + ce * z]
+
+
+def _ecliptic_to_equatorial(vector: Iterable[float]) -> list[float]:
+    x, y, z = [float(value) for value in vector]
+    ce = math.cos(J2000_OBLIQUITY_RAD)
+    se = math.sin(J2000_OBLIQUITY_RAD)
+    return [x, ce * y - se * z, se * y + ce * z]
+
+
+def _ra_dec_from_ecliptic_unit(vector: Iterable[float]) -> tuple[float, float]:
+    x, y, z = _ecliptic_to_equatorial(vector)
+    norm = max(math.sqrt(x * x + y * y + z * z), 1.0e-300)
+    x /= norm
+    y /= norm
+    z = max(-1.0, min(1.0, z / norm))
+    return math.degrees(math.atan2(y, x)) % 360.0, math.degrees(math.asin(z))
 
 
 def _safe_optional_float(value: Any) -> float | None:
@@ -4401,7 +4431,7 @@ def _fit_pre_cutoff_astrometric_state(
     observer = np.asarray(obs["observer"], dtype=float)
     observer_velocity = np.asarray(obs["observer_velocity"], dtype=float)
     sigma_arcsec = np.maximum(np.asarray(obs["sigma_arcsec"], dtype=float), 0.05)
-    sigma = sigma_arcsec / 206264.80624709636
+    sigma = sigma_arcsec / ARCSEC_PER_RAD
     c_au_d = C_M_S * SECONDS_PER_DAY / AU_M
     fit_epoch_jd = float(obs_jd[-1])
     full_prop_jd_asc = np.unique(np.concatenate([obs_jd, np.asarray([fit_epoch_jd], dtype=float)]))
@@ -4701,13 +4731,13 @@ def _fit_pre_cutoff_astrometric_state(
     seed_candidates = combined_candidates
     seed_diagnostics.update(shooting_diagnostics)
 
-    def predict_unit(
+    def predict_unit_with_metadata(
         state: Any,
         mask: Any | None = None,
         max_step_override: float | None = None,
         rtol_override: float | None = None,
         atol_override: float | None = None,
-    ) -> Any:
+    ) -> tuple[Any, Any, Any]:
         mask_arr = None if mask is None else np.asarray(mask, dtype=bool)
         obs_state = propagate_to_observations(
             state,
@@ -4732,7 +4762,23 @@ def _fit_pre_cutoff_astrometric_state(
         use_velocity = observer_velocity if mask_arr is None else observer_velocity[mask_arr]
         norms = np.linalg.norm(rel, axis=1)
         unit = rel / np.maximum(norms[:, None], 1.0e-300)
-        return _apply_first_order_aberration(unit, use_velocity)
+        return _apply_first_order_aberration(unit, use_velocity), light_time_days, norms
+
+    def predict_unit(
+        state: Any,
+        mask: Any | None = None,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+    ) -> Any:
+        unit, _, _ = predict_unit_with_metadata(
+            state,
+            mask=mask,
+            max_step_override=max_step_override,
+            rtol_override=rtol_override,
+            atol_override=atol_override,
+        )
+        return unit
 
     def angular_residual_arcsec(state: Any) -> Any:
         pred = predict_unit(state)
@@ -4945,14 +4991,30 @@ def _fit_pre_cutoff_astrometric_state(
         raise SourceError("Tier C observation-only OD multistart fit produced no candidate result")
     result = best_result
     x_scale = best_scale
-    initial_angular_arcsec = angular_residual_arcsec(result.x)
-    initial_train_arcsec = initial_angular_arcsec[train_mask]
-    median_abs = float(np.median(np.abs(initial_train_arcsec)))
-    mad = float(np.median(np.abs(np.abs(initial_train_arcsec) - median_abs)))
-    robust_scale = max(1.4826 * mad, float(np.median(sigma_arcsec)), 0.2)
-    rejection_limit = max(5.0 * robust_scale, 2.0)
-    candidate_mask = train_mask & (np.abs(initial_angular_arcsec) <= rejection_limit)
-    if int(np.count_nonzero(candidate_mask)) >= int(min_observations) and int(np.count_nonzero(train_mask & ~candidate_mask)) > 0:
+    rejection_history: list[dict[str, Any]] = []
+    rejection_limit = float("nan")
+    for rejection_pass in range(3):
+        pass_angular_arcsec = angular_residual_arcsec(result.x)
+        train_arcsec = pass_angular_arcsec[train_mask]
+        median_abs = float(np.median(np.abs(train_arcsec)))
+        mad = float(np.median(np.abs(np.abs(train_arcsec) - median_abs)))
+        robust_scale = max(1.4826 * mad, float(np.median(sigma_arcsec)), 0.2)
+        rejection_limit = max(4.5 * robust_scale, 2.0)
+        candidate_mask = train_mask & (np.abs(pass_angular_arcsec) <= rejection_limit)
+        rejected_count = int(np.count_nonzero(train_mask & ~candidate_mask))
+        rejection_history.append(
+            {
+                "pass": int(rejection_pass + 1),
+                "robust_scale_arcsec": float(robust_scale),
+                "rejection_limit_arcsec": float(rejection_limit),
+                "retained_count": int(np.count_nonzero(candidate_mask)),
+                "rejected_count": rejected_count,
+            }
+        )
+        if int(np.count_nonzero(candidate_mask)) < int(min_observations):
+            break
+        if np.array_equal(candidate_mask, fit_mask):
+            break
         fit_mask = candidate_mask
         result = least_squares(
             residuals_for(
@@ -5063,6 +5125,68 @@ def _fit_pre_cutoff_astrometric_state(
             covariance_transition_status = "finite_difference_nbody_state_transition_to_cutoff"
         except Exception as exc:
             covariance_transition_status = f"skipped-state-transition-failed: {exc}"
+    predicted_unit, light_time_days, topocentric_range_au = predict_unit_with_metadata(fit_state)
+    residual_rows: list[dict[str, Any]] = []
+    residual_east: list[float] = []
+    residual_north: list[float] = []
+    for index, observed_unit in enumerate(los):
+        east, north = tangent_basis(observed_unit)
+        delta = predicted_unit[index] - observed_unit
+        east_arcsec = float(np.dot(delta, east) * ARCSEC_PER_RAD)
+        north_arcsec = float(np.dot(delta, north) * ARCSEC_PER_RAD)
+        residual_east.append(east_arcsec)
+        residual_north.append(north_arcsec)
+        residual_rows.append(
+            {
+                "source_index": int(selected_indices[index]) if index < len(selected_indices) else int(index),
+                "jd_tdb": float(obs_jd[index]),
+                "obsid": str(obs["obsid"][index]),
+                "station": str(obs["station"][index]),
+                "astcat": str(obs["astcat"][index]),
+                "fit_role": (
+                    "holdout"
+                    if bool(holdout_mask[index])
+                    else "retained"
+                    if bool(fit_mask[index])
+                    else "rejected"
+                ),
+                "sigma_arcsec": float(sigma_arcsec[index]),
+                "residual_arcsec": float(angular_arcsec[index]),
+                "residual_east_arcsec": east_arcsec,
+                "residual_north_arcsec": north_arcsec,
+                "light_time_days": float(light_time_days[index]),
+                "topocentric_range_au": float(topocentric_range_au[index]),
+                "retained_for_fit": bool(fit_mask[index]),
+                "held_out": bool(holdout_mask[index]),
+                "rejected": bool(train_mask[index] and not fit_mask[index]),
+            }
+        )
+    station_summaries: list[dict[str, Any]] = []
+    for station_name in sorted({str(value) for value in obs["station"] if str(value)}):
+        station_mask = np.asarray([str(value) == station_name for value in obs["station"]], dtype=bool)
+        station_residuals = angular_arcsec[station_mask]
+        if len(station_residuals) == 0:
+            continue
+        station_summaries.append(
+            {
+                "station": station_name,
+                "count": int(len(station_residuals)),
+                "retained_count": int(np.count_nonzero(fit_mask & station_mask)),
+                "holdout_count": int(np.count_nonzero(holdout_mask & station_mask)),
+                "rms_arcsec": float(np.sqrt(np.mean(station_residuals * station_residuals))),
+                "max_abs_arcsec": float(np.max(np.abs(station_residuals))),
+            }
+        )
+    geometry_models = sorted({str(value) for value in obs["observer_geometry"] if str(value)})
+    geometry_validation_status = (
+        "accepted"
+        if geometry_models
+        and np.all(np.isfinite(observer))
+        and np.all(np.isfinite(observer_velocity))
+        and np.all(np.isfinite(light_time_days))
+        and float(np.max(light_time_days)) > 0.0
+        else "rejected"
+    )
     rejected_indices = [int(index) for index in np.flatnonzero(train_mask & ~fit_mask)]
     heldout_indices = [int(index) for index in np.flatnonzero(holdout_mask)]
     station_count = int(len({str(value) for value in obs["station"] if str(value)}))
@@ -5098,6 +5222,7 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_fit_solver": "staged_scipy_least_squares_differential_correction",
         "astrometry_fit_stage_plan": stage_plan,
         "astrometry_fit_stage_count": int(len(stage_plan)),
+        "astrometry_fit_rejection_history": rejection_history,
         "astrometry_preforecast_gate_status": od_preforecast_gate_status,
         "astrometry_preforecast_gate_passed": bool(od_preforecast_gate_passed),
         "astrometry_preforecast_gate_fit_rms_limit_arcsec": float(od_gate_rms_limit_arcsec),
@@ -5107,13 +5232,23 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_light_time_model": "iterative_first_order_retarded_position",
         "astrometry_aberration_model": "first_order_observer_velocity_transverse_aberration",
         "astrometry_observer_geometry_source": "precomputed_topocentric_observer_vectors_from_astrometry_csv",
-        "astrometry_observer_geometry_models": sorted({str(value) for value in obs["observer_geometry"] if str(value)}),
+        "astrometry_observer_geometry_models": geometry_models,
+        "astrometry_geometry_validation_status": geometry_validation_status,
+        "astrometry_light_time_days_median": float(np.median(light_time_days)),
+        "astrometry_light_time_days_max": float(np.max(light_time_days)),
+        "astrometry_topocentric_range_au_median": float(np.median(topocentric_range_au)),
+        "astrometry_topocentric_range_au_min": float(np.min(topocentric_range_au)),
+        "astrometry_topocentric_range_au_max": float(np.max(topocentric_range_au)),
         "astrometry_observer_velocity_source": str(obs["observer_velocity_source"]),
         "astrometry_weighting_model": "reported_ADES_RMS_or_precision_with_catalog_date_floor",
         "astrometry_weight_sigma_arcsec_median": float(np.median(sigma_arcsec)),
         "astrometry_weight_sigma_arcsec_min": float(np.min(sigma_arcsec)),
         "astrometry_station_count": station_count,
         "astrometry_catalogs": sorted({str(value) for value in obs["astcat"] if str(value)}),
+        "astrometry_residual_east_rms_arcsec": float(np.sqrt(np.mean(np.asarray(residual_east, dtype=float) ** 2))),
+        "astrometry_residual_north_rms_arcsec": float(np.sqrt(np.mean(np.asarray(residual_north, dtype=float) ** 2))),
+        "astrometry_residual_station_summary": station_summaries,
+        "astrometry_residual_table_rows": residual_rows,
         "astrometry_outlier_rejection_limit_arcsec": float(rejection_limit),
         "astrometry_fit_success": bool(result.success),
         "astrometry_fit_status": int(result.status),
@@ -5163,6 +5298,204 @@ def _fit_pre_cutoff_astrometric_state(
     diagnostics["astrometry_fit_accepted_despite_status"] = bool(acceptable_nonconverged)
     diagnostics["astrometry_fit_failure_reason"] = "" if bool(result.success) or acceptable_nonconverged else str(result.message)
     return cutoff_state, diagnostics
+
+
+def write_synthetic_tier_c_astrometry_csv(
+    path: Path,
+    cutoff_jd: float,
+    state_at_cutoff_au_d: Iterable[float],
+    observation_count: int = 48,
+    arc_days: float = 160.0,
+    station_count: int = 6,
+    sigma_arcsec: float = 0.10,
+    noise_arcsec: float = 0.0,
+) -> Path:
+    """Write deterministic synthetic topocentric astrometry for OD recovery tests."""
+    import numpy as np
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = np.asarray(list(state_at_cutoff_au_d), dtype=float)
+    if state.shape != (6,):
+        raise SourceError("synthetic OD truth state must have six components")
+    count = max(8, int(observation_count))
+    stations = max(2, int(station_count))
+    cutoff = float(cutoff_jd)
+    arc = max(float(arc_days), 2.0)
+    c_au_d = C_M_S * SECONDS_PER_DAY / AU_M
+    jds = np.linspace(cutoff - arc, cutoff - 1.0, count)
+    omega = 2.0 * math.pi / 365.256363004
+
+    def object_position(jd_value: float) -> Any:
+        dt_days = float(jd_value) - cutoff
+        return state[:3] + state[3:] * dt_days
+
+    def observer_state(row_index: int, jd_value: float) -> tuple[Any, Any]:
+        phase = omega * (float(jd_value) - cutoff) + 2.0 * math.pi * (row_index % stations) / stations
+        wobble = 0.37 * math.sin(0.11 * row_index)
+        radius_x = 0.16 + 0.015 * math.sin(row_index)
+        radius_y = 0.13 + 0.010 * math.cos(0.7 * row_index)
+        radius_z = 0.035
+        x = radius_x * math.cos(phase + wobble)
+        y = radius_y * math.sin(phase - 0.5 * wobble)
+        z = radius_z * math.sin(0.53 * phase + 0.2 * row_index)
+        vx = -radius_x * omega * math.sin(phase + wobble)
+        vy = radius_y * omega * math.cos(phase - 0.5 * wobble)
+        vz = radius_z * 0.53 * omega * math.cos(0.53 * phase + 0.2 * row_index)
+        return np.asarray([x, y, z], dtype=float), np.asarray([vx, vy, vz], dtype=float)
+
+    rows: list[dict[str, Any]] = []
+    for index, jd_value in enumerate(jds):
+        observer, observer_velocity = observer_state(index, float(jd_value))
+        receive_pos = object_position(float(jd_value))
+        emit_pos = receive_pos.copy()
+        for _ in range(4):
+            rel_iter = emit_pos - observer
+            light_time_days = float(np.linalg.norm(rel_iter)) / max(c_au_d, 1.0e-300)
+            emit_pos = object_position(float(jd_value) - light_time_days)
+        rel = emit_pos - observer
+        unit = rel / max(float(np.linalg.norm(rel)), 1.0e-300)
+        apparent = _apply_first_order_aberration(unit.reshape(1, 3), observer_velocity.reshape(1, 3))[0]
+        if float(noise_arcsec) > 0.0:
+            ref = np.asarray([0.0, 0.0, 1.0], dtype=float)
+            if abs(float(np.dot(ref, apparent))) > 0.92:
+                ref = np.asarray([0.0, 1.0, 0.0], dtype=float)
+            east = np.cross(ref, apparent)
+            east = east / max(float(np.linalg.norm(east)), 1.0e-300)
+            north = np.cross(apparent, east)
+            north = north / max(float(np.linalg.norm(north)), 1.0e-300)
+            deterministic_noise = (
+                math.sin(1.7 * index) * east + math.cos(2.3 * index) * north
+            ) * (float(noise_arcsec) / ARCSEC_PER_RAD)
+            apparent = apparent + deterministic_noise
+            apparent = apparent / max(float(np.linalg.norm(apparent)), 1.0e-300)
+        ra_deg, dec_deg = _ra_dec_from_ecliptic_unit(apparent)
+        rows.append(
+            {
+                "jd_tdb": f"{float(jd_value):.9f}",
+                "date_tdb": _jd_to_iso_date(float(jd_value)),
+                "ra_deg": f"{ra_deg:.12f}",
+                "dec_deg": f"{dec_deg:.12f}",
+                "observer_x_au": f"{float(observer[0]):.15e}",
+                "observer_y_au": f"{float(observer[1]):.15e}",
+                "observer_z_au": f"{float(observer[2]):.15e}",
+                "observer_vx_au_d": f"{float(observer_velocity[0]):.15e}",
+                "observer_vy_au_d": f"{float(observer_velocity[1]):.15e}",
+                "observer_vz_au_d": f"{float(observer_velocity[2]):.15e}",
+                "sigma_arcsec": f"{float(sigma_arcsec):.6g}",
+                "rms_ra_arcsec": f"{float(sigma_arcsec):.6g}",
+                "rms_dec_arcsec": f"{float(sigma_arcsec):.6g}",
+                "precision_ra_arcsec": f"{float(sigma_arcsec):.6g}",
+                "precision_dec_arcsec": f"{float(sigma_arcsec):.6g}",
+                "stn": f"S{index % stations:02d}",
+                "obsid": f"synthetic-{index:04d}",
+                "astcat": "synthetic_truth",
+                "observer_geometry": "synthetic_spice_grade_topocentric",
+                "source": "deterministic synthetic OD truth harness",
+            }
+        )
+    fieldnames = list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def run_synthetic_od_recovery_truth_test(
+    output_dir: Path,
+    cutoff_jd: float = 2460000.5,
+    state_at_cutoff_au_d: Iterable[float] | None = None,
+    observation_count: int = 48,
+    arc_days: float = 160.0,
+    station_count: int = 6,
+    noise_arcsec: float = 0.0,
+) -> dict[str, Any]:
+    """Generate synthetic astrometry, fit it through Tier C OD, and score recovery."""
+    import numpy as np
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    truth_state = np.asarray(
+        list(state_at_cutoff_au_d)
+        if state_at_cutoff_au_d is not None
+        else [1.03, -0.18, 0.07, -7.2e-4, 1.05e-3, 1.8e-4],
+        dtype=float,
+    )
+    csv_path = write_synthetic_tier_c_astrometry_csv(
+        output_dir / "synthetic_tier_c_astrometry.csv",
+        cutoff_jd,
+        truth_state,
+        observation_count=observation_count,
+        arc_days=arc_days,
+        station_count=station_count,
+        sigma_arcsec=0.10,
+        noise_arcsec=noise_arcsec,
+    )
+
+    class SyntheticNeo:
+        physical = PhysicalParameters()
+
+    fitted_state, diagnostics = _fit_pre_cutoff_astrometric_state(
+        csv_path,
+        float(cutoff_jd),
+        min(18, max(8, int(observation_count) // 2)),
+        SyntheticNeo(),
+        None,
+        {},
+        "barycentric",
+        (0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        "DOP853",
+        1.0e-11,
+        1.0e-13,
+        False,
+        False,
+        0,
+        12,
+        240,
+        max(2, int(observation_count) // 8),
+        None,
+        0.0,
+    )
+    fitted_state = np.asarray(fitted_state, dtype=float)
+    position_error_km = float(np.linalg.norm(fitted_state[:3] - truth_state[:3]) * AU_KM)
+    velocity_error_m_s = float(np.linalg.norm(fitted_state[3:] - truth_state[3:]) * AU_M / SECONDS_PER_DAY)
+    fit_rms = float(diagnostics.get("astrometry_fit_rms_arcsec", float("nan")))
+    holdout_rms = float(diagnostics.get("astrometry_fit_holdout_rms_arcsec", float("nan")))
+    passed = bool(
+        math.isfinite(position_error_km)
+        and position_error_km <= 1_000.0
+        and math.isfinite(velocity_error_m_s)
+        and velocity_error_m_s <= 0.10
+        and math.isfinite(fit_rms)
+        and fit_rms <= 0.05
+        and math.isfinite(holdout_rms)
+        and holdout_rms <= 0.05
+    )
+    summary = {
+        "passed": passed,
+        "synthetic_astrometry_csv": str(csv_path),
+        "cutoff_jd_tdb": float(cutoff_jd),
+        "truth_state_au_d": [float(value) for value in truth_state],
+        "fitted_state_au_d": [float(value) for value in fitted_state],
+        "position_error_km": position_error_km,
+        "velocity_error_m_s": velocity_error_m_s,
+        "fit_rms_arcsec": fit_rms,
+        "holdout_rms_arcsec": holdout_rms,
+        "observation_count": int(observation_count),
+        "arc_days": float(arc_days),
+        "station_count": int(station_count),
+        "diagnostics": diagnostics,
+    }
+    (output_dir / "synthetic_od_recovery_report.json").write_text(
+        json.dumps(summary, default=_json_default, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    _write_tier_c_astrometry_residuals(output_dir, diagnostics)
+    return summary
 
 
 def _fetch_planetary_perturbers(
@@ -5577,6 +5910,45 @@ def _write_od_covariance_forecast(
         cad_q05, cad_q95 = np.quantile(cad_distances, [0.05, 0.95])
         numerical_diagnostics["nearest_cad_od_covariance_width90_km"] = float(cad_q95 - cad_q05)
     return table_paths
+
+
+def _write_tier_c_astrometry_residuals(
+    output_dir: Path,
+    numerical_diagnostics: dict[str, Any],
+) -> list[str]:
+    import csv
+
+    rows = numerical_diagnostics.get("astrometry_residual_table_rows")
+    if not isinstance(rows, list) or not rows:
+        numerical_diagnostics["astrometry_residual_table_status"] = "skipped-no-residual-rows"
+        return []
+    output_dir.mkdir(parents=True, exist_ok=True)
+    table_path = output_dir / "table_tier_c_astrometry_residuals.csv"
+    fieldnames = [
+        "source_index",
+        "jd_tdb",
+        "obsid",
+        "station",
+        "astcat",
+        "fit_role",
+        "sigma_arcsec",
+        "residual_arcsec",
+        "residual_east_arcsec",
+        "residual_north_arcsec",
+        "light_time_days",
+        "topocentric_range_au",
+        "retained_for_fit",
+        "held_out",
+        "rejected",
+    ]
+    with table_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in fieldnames})
+    numerical_diagnostics["astrometry_residual_table_status"] = "ok"
+    numerical_diagnostics["astrometry_residual_table"] = str(table_path)
+    return [str(table_path)]
 
 
 def _write_dynamics_tables(
@@ -6574,6 +6946,7 @@ def run_dynamical_propagation(
 
     table_paths = _write_dynamics_tables(output_dir, meta, integrated_state, integrated_dist_au, residual_km, anchor_rows)
     if effective_tier == "C":
+        table_paths.extend(_write_tier_c_astrometry_residuals(output_dir, dyn_diag))
         table_paths.extend(
             _write_od_covariance_forecast(
                 output_dir,
@@ -6661,7 +7034,7 @@ def run_dynamical_propagation(
             "Tier C starts at a declared cutoff using a pre-cutoff astrometry CSV N-body topocentric angular OD fit with observation-only range-grid seeding, light-time correction, first-order observer-velocity aberration, and held-out residual covariance calibration.",
             "The cascade acceleration magnitude is source-backed by SBDB non-gravitational A1/A2 terms unless explicitly supplied by the user.",
             "The GI_N/OI_N cascade and phasing terms remain hypothesis-driven perturbations and are not an accepted replacement for JPL force modeling or orbit determination.",
-            "Tier C no longer uses a Horizons asteroid state as the optimizer seed; strict trust still depends on passing the full multi-NEO hard-threshold benchmark suite.",
+            "Tier C no longer uses a Horizons asteroid state as the optimizer seed; strict trust still depends on passing the Apophis hard-threshold benchmark suite.",
         ],
     )
 
@@ -8986,6 +9359,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-standard-nongrav", action="store_true", help="Disable standard SBDB A1/A2 radial-transverse non-gravitational acceleration.")
     parser.add_argument("--phase-warp-gain", type=float, default=1.0, help="Multiplier for Neo/gravity phasing: RK4 applies a bounded position warp; DOP853 applies continuous acceleration modulation.")
     parser.add_argument("--cascade-accel-au-d2", type=float, default=None, help="Optional cascade acceleration magnitude in au/day^2; defaults to SBDB A1/A2 norm.")
+    parser.add_argument("--synthetic-od-truth-test", action="store_true", help="Run the deterministic Tier C synthetic OD recovery harness and exit without network calls.")
+    parser.add_argument("--synthetic-od-output-dir", type=Path, default=Path("outputs/synthetic_od_truth_test"), help="Output directory for --synthetic-od-truth-test artifacts.")
     parser.add_argument(
         "--plot-dir",
         default="/Users/sebastianp/Asteroid-NEO/outputs",
@@ -9000,6 +9375,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         run_self_tests()
         return 0
+    if args.synthetic_od_truth_test:
+        summary = run_synthetic_od_recovery_truth_test(args.synthetic_od_output_dir)
+        print(
+            "synthetic OD recovery "
+            f"{'passed' if summary['passed'] else 'failed'}: "
+            f"position_error={summary['position_error_km']:.3f} km, "
+            f"velocity_error={summary['velocity_error_m_s']:.6f} m/s, "
+            f"fit_rms={summary['fit_rms_arcsec']:.6f} arcsec, "
+            f"holdout_rms={summary['holdout_rms_arcsec']:.6f} arcsec"
+        )
+        return 0 if bool(summary["passed"]) else 2
 
     try:
         report = analyze(args.target, args.date_min, args.date_max, args.dist_max)

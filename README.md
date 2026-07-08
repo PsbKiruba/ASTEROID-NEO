@@ -143,10 +143,10 @@ For incremental/local checks against the existing Apophis bundles:
 python tools/benchmark_neos.py --evaluate --include-local-outputs --allow-partial
 ```
 
-The benchmark manifest currently covers Apophis, Bennu, Didymos, Ryugu,
-Phaethon, Eros, and Itokawa with Tier A reconstruction and Tier B
-Horizons-pre-cutoff forecast profiles. Tier C astrometry-pre-cutoff profiles are
-included only when matching observation CSV files are supplied:
+The benchmark manifest is Apophis-only with Tier A reconstruction, Tier B
+Horizons-pre-cutoff forecast, and three Tier C astrometry-pre-cutoff sensitivity
+profiles. Tier C profiles are included only when a matching Apophis observation
+CSV is supplied:
 
 ```bash
 python tools/benchmark_neos.py --dry-run --astrometry-root data/astrometry --include-tier-c
@@ -161,32 +161,43 @@ should also carry `observer_vx_au_d`, `observer_vy_au_d`,
 If observer velocity columns are absent, Tier C estimates them by finite
 differencing the observer-position sequence. The
 `--allow-partial` flag is intentionally explicit: without it, threshold
-evaluation requires the configured full seven-NEO suite. Default Tier C gates
+evaluation requires the configured full Apophis benchmark suite. Default Tier C gates
 also require at least 30 total and retained astrometric observations, at least
 two stations, at least a 7-day arc, observation-only OD seeding, held-out
 covariance calibration, SPICE-generated observer geometry, an accepted
 pre-forecast astrometry holdout gate, accepted post-forecast RMSE trust gates,
 target-aware CAD-anchor availability, mandatory non-NaN sensitivity-drift
-metrics, and the existing forecast/CAD hard-error thresholds. Apophis and
-Bennu are treated as CAD-anchor-required benchmark targets; objects with no
-CAD anchors in the requested window are reported as not applicable instead of
-being mislabeled as missing-CAD failures.
+metrics, and the existing forecast/CAD hard-error thresholds. Apophis is the
+only CAD-anchor-required benchmark target in the default suite.
+
+Before treating Tier C failures as forecast failures, run the synthetic OD
+truth harness. It generates deterministic topocentric astrometry from a known
+state, fits it through the same Tier C OD loop, and reports state recovery error,
+fit RMS, holdout RMS, and a residual table:
+
+```bash
+python astro.py --synthetic-od-truth-test --synthetic-od-output-dir outputs/synthetic_od_truth_test
+```
 
 The Tier C OD loop fits the state at the last retained pre-cutoff observation,
 then propagates that fitted state to the declared forecast cutoff. This avoids
 solving a poorly conditioned multi-year backward OD problem at every residual
 evaluation. Initial states are still observation-only: the seed pool combines a
 range-grid initializer with N-body endpoint shooting across the pre-cutoff
-angular arc. The broad benchmark profile now keeps four range-diverse seed
-candidates, stages the differential correction through short-arc,
-multi-night, and full-pre-cutoff masks, and runs the OD fit with the requested
-integrator instead of downgrading DOP853 to an RK4 shortcut. The default Tier C
-profile now enforces a recent-arc guard (`--astrometry-max-arc-days 180`) so a
-sparse multi-year astrometry bundle fails fast before the expensive OD solve;
-use a denser pre-cutoff bundle or deliberately relax that guard for a slower
-long-arc diagnostic. Benchmark execution also has a per-profile runtime guard;
-a timeout writes a failure `report.json` so threshold evaluation fails
-explicitly instead of hanging.
+angular arc. The benchmark profile now keeps range-diverse seed candidates,
+stages differential correction through short-arc, multi-night, and
+full-pre-cutoff masks, performs robust outlier rejection with rejected
+observations reported, writes `table_tier_c_astrometry_residuals.csv`, and runs
+the OD fit with the requested integrator instead of downgrading DOP853 to an RK4
+shortcut. Tier B and Tier C benchmark trust paths use a standard-force baseline
+with the hypothesis cascade/phasing disabled; the hypothesis layer remains a
+diagnostic, not part of the forecast trust claim. The default Tier C profile
+enforces a recent-arc guard (`--astrometry-max-arc-days 180`) so a sparse
+multi-year astrometry bundle fails fast before the expensive OD solve; use a
+denser pre-cutoff bundle or deliberately relax that guard for a slower long-arc
+diagnostic. Benchmark execution also has a per-profile runtime guard; a timeout
+writes a failure `report.json` so threshold evaluation fails explicitly instead
+of hanging.
 
 Real Tier C input CSVs can be prepared from public MPC astrometry and MPC
 observatory-code geometry:
@@ -484,10 +495,12 @@ N-body force model used for the forecast, compared against observer-centered
 RA/Dec with an iterative light-time correction, and weighted from ADES/MPC
 uncertainty fields with conservative catalog/date floors. The optimizer seed is
 generated from pre-cutoff astrometry only via topocentric range-grid candidates
-and staged N-body endpoint-shooting candidates, including far-range branches for
-non-Apophis targets; Horizons asteroid vectors are not used as an OD seed.
+and staged N-body endpoint-shooting candidates; Horizons asteroid vectors are
+not used as an OD seed.
 Observer velocity is used for first-order aberration, and covariance is inflated
 from held-out pre-cutoff residuals when enough observations are available.
+Residuals are reported by observation and summarized by station/date role before
+any forecast trust claim is accepted.
 Purpose: closest supported protocol to independent forecasting.
 Trust claim: strongest available in this repository, but still not a replacement
 for professional orbit determination.
@@ -666,6 +679,8 @@ The dynamics run writes:
 | `report.json` | Machine-readable full report |
 | `table_dynamical_integrator_timeseries.csv` | Propagated distance time series |
 | `table_dynamical_integrator_anchor_validation.csv` | CAD anchor comparison |
+| `table_tier_c_astrometry_residuals.csv` | Tier C retained, held-out, and rejected astrometry residual diagnostics |
+| `table_tier_c_od_covariance_forecast.csv` | Tier C state-covariance forecast envelope |
 | `table_covariance_gi_oi_cascade_uncertainty.csv` | Covariance and cascade uncertainty summary |
 | `fig_dynamical_integrator_distance.*` | Distance curve against Horizons |
 | `fig_dynamical_integrator_residuals.*` | Residual diagnostics |
@@ -711,22 +726,9 @@ The NEO Hypothesis terms are experimental diagnostics from the supplied hypothes
 
 CAD anchors are used for validation overlays only in the active predictor branch. They should not be interpreted as training labels or proof of independent operational accuracy.
 
-Prediction quality for another asteroid depends on the availability and quality of SBDB covariance, Horizons vectors, non-gravitational model parameters, and close-approach geometry.
-
-## Applying to Other NEOs
-
-Use any SBDB/Horizons-resolvable designation:
-
-```bash
-python Clude_gen-V5.py \
-  --target "101955 Bennu" \
-  --date-min now \
-  --date-max 2050-01-01 \
-  --dist-max 0.5 \
-  --dynamics \
-  --plot-dir outputs/bennu \
-  --json outputs/bennu/report.json
-```
+The benchmark suite is intentionally Apophis-only; adding another object should
+be treated as a deliberate research expansion rather than part of the default
+robustness claim.
 
 Recommended scientific practice:
 

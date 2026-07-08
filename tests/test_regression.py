@@ -268,6 +268,21 @@ def test_tier_c_od_covariance_forecast_table_validates(tmp_path: Path) -> None:
     neo.validate_csv_table(Path(paths[0]))
 
 
+def test_synthetic_od_truth_harness_recovers_known_state(tmp_path: Path) -> None:
+    summary = neo.run_synthetic_od_recovery_truth_test(
+        tmp_path / "synthetic_truth",
+        observation_count=36,
+        arc_days=120.0,
+        station_count=5,
+    )
+    assert summary["passed"] is True
+    assert summary["position_error_km"] < 1000.0
+    assert summary["fit_rms_arcsec"] < 0.05
+    residual_table = tmp_path / "synthetic_truth" / "table_tier_c_astrometry_residuals.csv"
+    assert residual_table.exists()
+    neo.validate_csv_table(residual_table)
+
+
 def test_sensitivity_summary_writes_existing_bundle_report(tmp_path: Path) -> None:
     script = Path(__file__).parents[1] / "tools" / "sensitivity_sweep.py"
     subprocess.run(
@@ -613,9 +628,11 @@ def test_benchmark_manifest_adds_tier_c_when_astrometry_exists(tmp_path: Path) -
     )
     manifest = json.loads((tmp_path / "bench" / "benchmark_manifest.json").read_text(encoding="utf-8"))
     tier_c_rows = [row for row in manifest if row["forecast_tier"] == "C"]
-    assert len(tier_c_rows) == 1
-    assert tier_c_rows[0]["target_label"] == "apophis"
-    assert tier_c_rows[0]["astrometry_csv"].endswith("apophis.csv")
+    assert len(tier_c_rows) >= 3
+    assert {row["target_label"] for row in tier_c_rows} == {"apophis"}
+    assert all(row["astrometry_csv"].endswith("apophis.csv") for row in tier_c_rows)
     assert tier_c_rows[0]["date_min"] == "2025-06-15"
+    assert all(row["force_model_role"] == "standard_nbody_baseline_no_hypothesis_cascade" for row in tier_c_rows)
     command = tier_c_rows[0]["command"]
     assert command[command.index("--astrometry-start-date") + 1] == "2025-06-18"
+    assert command[command.index("--cascade-vector-weights") + 1] == "0,0,0"
