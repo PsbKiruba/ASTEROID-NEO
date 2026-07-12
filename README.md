@@ -301,15 +301,19 @@ The hypothesis gamma is not $GM/c^2$. It is a dimensionless ratio selected from 
 
 where the $g$ values are the surface-gravity values transcribed from the supplied PDF.
 
-### Speed Ratio
+### Orbital Tilt Parameter
 
-The close-approach relative speed is converted into:
+The hypothesis parameter previously labelled in this repository as `v/c` was a
+misread. It is the orbital tilt parameter, implemented as the SBDB orbital
+inclination converted to radians:
 
 ```math
-\upsilon = \frac{v}{c}
+\nu_\mathrm{tilt} = i_\mathrm{rad}
 ```
 
-where $v$ is the selected CAD relative speed and $c$ is the speed of light.
+The selected speed $U$ remains a separate physical speed term in the extracted
+diagnostic equations. It is not divided by the speed of light for this
+parameter.
 
 ### Hypothesis Diagnostic Terms
 
@@ -317,32 +321,32 @@ The code preserves the PDF-style diagnostic family as a separated layer. Represe
 
 ```math
 J_{\odot,\mathrm{crit}} =
-\frac{N\,\Delta T\,e\,f\,\gamma\,U}{\left(1 + \upsilon\right)^2}
+\frac{N\,\Delta T\,e\,f\,\gamma\,U}{\left(1 + \nu_\mathrm{tilt}\right)^2}
 ```
 
 ```math
 T_\mathrm{norm} =
-\frac{N\,\gamma\,e\,f}{\upsilon\,U}
+\frac{N\,\gamma\,e\,f}{\nu_\mathrm{tilt}\,U}
 ```
 
 ```math
 T_\mathrm{cause} =
-\frac{\gamma\,e\,f\,\upsilon\,U}{J_{\odot,\mathrm{crit}}}
+\frac{\gamma\,e\,f\,\nu_\mathrm{tilt}\,U}{J_{\odot,\mathrm{crit}}}
 ```
 
 ```math
 A_\mathrm{cause}^{-1} =
-\frac{\gamma\,e\,f\,U}{J_{\odot,\mathrm{crit}}\,\upsilon}
+\frac{\gamma\,e\,f\,U}{J_{\odot,\mathrm{crit}}\,\nu_\mathrm{tilt}}
 ```
 
 ```math
 \Delta_\mathrm{slip} =
-\frac{N\,\gamma\,e\,f\,\upsilon}{U}
+\frac{N\,\gamma\,e\,f\,\nu_\mathrm{tilt}}{U}
 ```
 
 ```math
 \Phi_\mathrm{NEO} =
-\frac{U\,\upsilon\,\Delta T\,e}{\gamma}
+\frac{U\,\nu_\mathrm{tilt}\,\Delta T\,e}{\gamma}
 ```
 
 The implementation reports range-preserved values over the PDF $N$ bands rather than collapsing every diagnostic into a single unqualified scalar.
@@ -563,7 +567,7 @@ labels.
 | `CloseApproach` | Stores CAD close-approach rows |
 | `SentryStatus` | Stores JPL Sentry status |
 | `NEOObject` | Combines SBDB, CAD, Sentry, and source records |
-| `HypothesisTerms` | Stores gamma, speed ratio, Seq/Traj diagnostics, GI/OI terms |
+| `HypothesisTerms` | Stores gamma, orbital tilt, Seq/Traj diagnostics, GI/OI terms |
 | `DynamicalPropagationReport` | Stores predictor metrics, plots, tables, caveats |
 | `AnalysisReport` | Top-level report object serialized to JSON |
 
@@ -729,6 +733,12 @@ Figures are saved in PNG, SVG, and PDF form for both inspection and manuscript w
 
 ## Current Validation Snapshot
 
+Important: runs generated before the orbital-tilt correction used the wrong
+interpretation for the hypothesis scalar formerly labelled `v/c`. Those reports
+must not be cited for hypothesis diagnostics, GI/OI cascade terms, phasing
+terms, or any run where the hypothesis perturbation was enabled. Regenerate
+outputs with the corrected code before making a scientific claim.
+
 A full Apophis run on 2026-04-29 with barycentric N-body propagation, DOP853, 1-day Horizons cadence, 1-hour close-approach refinement, and no osculating refreshes produced:
 
 | Metric | Value |
@@ -769,7 +779,10 @@ This is a useful failure: the current code now distinguishes a diverse,
 SPICE-backed input selection and accepted exact-polish solve from a scientifically
 unacceptable OD/forecast result. The remaining problem is predictor fidelity, not
 metadata plumbing. The smoke run skipped covariance samples and plots, so it is
-only a fast gate diagnostic, not a full benchmark claim.
+only a fast gate diagnostic, not a full benchmark claim. Because it was produced
+before the orbital-tilt correction, regenerate it before citing any hypothesis
+diagnostic values from that report; the forecast rejection status itself remains
+the relevant trust conclusion.
 
 ## Scientific Limitations
 

@@ -440,7 +440,8 @@ class HypothesisInputs:
     gamma_rule: str
     delta_t_s: float
     orbital_speed_m_s: float
-    upsilon_v_over_c: float
+    orbital_tilt_rad: float
+    orbital_tilt_deg: float
     eccentricity: float
     focal_distance_m: float
     perihelion_m: float
@@ -1057,14 +1058,29 @@ def _poly_u_cubic(U: float) -> float:
     return (((1.0 * U + 3.0) * U + 6.0) * U + 6.0)
 
 
-def _inner_frac(upsilon: float) -> float:
-    if upsilon == 0.0:
-        raise ValueError("upsilon must be non-zero")
-    sq = math.sqrt(upsilon * upsilon + 2.0)
-    denom = (upsilon * upsilon) * (5670.0 - 5076.0 * sq)
+def _orbital_tilt_parameter_rad(inclination_deg: float) -> float:
+    return max(abs(math.radians(float(inclination_deg))), 1.0e-12)
+
+
+def _orbital_tilt_from_state_rad(r_au: Any, v_au_d: Any) -> float:
+    import numpy as np
+
+    h = np.cross(np.asarray(r_au, dtype=float), np.asarray(v_au_d, dtype=float))
+    h_norm = float(np.linalg.norm(h))
+    if not math.isfinite(h_norm) or h_norm <= 0.0:
+        return 1.0e-12
+    cos_i = max(-1.0, min(1.0, float(h[2]) / h_norm))
+    return max(abs(math.acos(cos_i)), 1.0e-12)
+
+
+def _inner_frac(orbital_tilt: float) -> float:
+    if orbital_tilt == 0.0:
+        raise ValueError("orbital_tilt must be non-zero")
+    sq = math.sqrt(orbital_tilt * orbital_tilt + 2.0)
+    denom = (orbital_tilt * orbital_tilt) * (5670.0 - 5076.0 * sq)
     if denom == 0.0:
         raise ValueError("inner denominator is zero")
-    numer = sq * ((upsilon * upsilon + 2.0) ** 6) * ((sq - 1.5) ** 5)
+    numer = sq * ((orbital_tilt * orbital_tilt + 2.0) ** 6) * ((sq - 1.5) ** 5)
     return numer / denom
 
 
@@ -1090,28 +1106,28 @@ def calc_jsuncrit(n: float, delta_t: float, ecc: float, f_dist: float, gamma: fl
     return n * delta_t * ecc * f_dist * gamma / math.sqrt(_poly_u(U))
 
 
-def calc_time_norm(n: float, gamma: float, ecc: float, f_dist: float, upsilon: float, U: float) -> float:
-    denom = 32.0 * (gamma * ecc * f_dist) ** 2 * _inner_frac(upsilon)
+def calc_time_norm(n: float, gamma: float, ecc: float, f_dist: float, orbital_tilt: float, U: float) -> float:
+    denom = 32.0 * (gamma * ecc * f_dist) ** 2 * _inner_frac(orbital_tilt)
     _require_nonzero(denom, "time_norm denominator")
     return math.sqrt(abs((7.0 ** 4) * _poly_u(U) / denom)) / n
 
 
-def calc_time_cause(gamma: float, ecc: float, f_dist: float, upsilon: float, U: float, jsun: float) -> float:
+def calc_time_cause(gamma: float, ecc: float, f_dist: float, orbital_tilt: float, U: float, jsun: float) -> float:
     denom = gamma * ecc * f_dist
     _require_nonzero(denom, "time_cause gamma*ecc*f")
-    inner = (upsilon**2 + 1.0) / math.sqrt(1.5 + math.sqrt(upsilon**2 + 2.0))
+    inner = (orbital_tilt**2 + 1.0) / math.sqrt(1.5 + math.sqrt(orbital_tilt**2 + 2.0))
     return math.sqrt(math.sqrt(inner)) * (jsun / denom) * math.sqrt(_poly_u(U))
 
 
-def calc_acceleration_cause_inverse(gamma: float, ecc: float, f_dist: float, U: float, jsun: float, upsilon: float) -> float:
+def calc_acceleration_cause_inverse(gamma: float, ecc: float, f_dist: float, U: float, jsun: float, orbital_tilt: float) -> float:
     denom = 2.0 * _poly_u_cubic(U)
     _require_nonzero(denom, "acceleration_cause_inverse polynomial denominator")
-    inner = (upsilon**2 + 1.0) / math.sqrt(1.5 + math.sqrt(upsilon**2 + 2.0))
+    inner = (orbital_tilt**2 + 1.0) / math.sqrt(1.5 + math.sqrt(orbital_tilt**2 + 2.0))
     return (gamma * ecc * f_dist * math.sqrt(_poly_u(U)) / denom) * jsun * math.sqrt(inner)
 
 
-def calc_trajectory_slip(n: float, gamma: float, ecc: float, f_dist: float, upsilon: float, U: float) -> float:
-    denom = 32.0 * (gamma * ecc * f_dist) ** 2 * _inner_frac(upsilon)
+def calc_trajectory_slip(n: float, gamma: float, ecc: float, f_dist: float, orbital_tilt: float, U: float) -> float:
+    denom = 32.0 * (gamma * ecc * f_dist) ** 2 * _inner_frac(orbital_tilt)
     _require_nonzero(denom, "trajectory_slip denominator")
     return math.sqrt(abs((7.0 ** 4) * _poly_u(U) / denom)) / (2.0 * _poly_u_cubic(U) * n)
 
@@ -1122,15 +1138,15 @@ def calc_trajectory_precession(n: float, delta_t: float, ecc: float, gamma: floa
     return n * delta_t * ecc * gamma / denom
 
 
-def calc_neo_phasing(U: float, upsilon: float, delta_t: float, ecc: float, gamma: float) -> float:
+def calc_neo_phasing(U: float, orbital_tilt: float, delta_t: float, ecc: float, gamma: float) -> float:
     denom = 2.0 * delta_t * ecc * gamma * _poly_u_cubic(U)
     _require_nonzero(denom, "neo_phasing denominator")
-    inner = math.sqrt(math.sqrt((upsilon**2 + 1.0) / math.sqrt(1.5 + math.sqrt(upsilon**2 + 2.0))))
+    inner = math.sqrt(math.sqrt((orbital_tilt**2 + 1.0) / math.sqrt(1.5 + math.sqrt(orbital_tilt**2 + 2.0))))
     return (_poly_u(U) ** 1.5) * inner / denom
 
 
-def calc_gravity_neo_phasing(G_val: float, delta_t: float, ecc: float, gamma: float, U: float, upsilon: float) -> float:
-    inner = math.sqrt(math.sqrt((upsilon**2 + 1.0) / math.sqrt(1.5 + math.sqrt(upsilon**2 + 2.0))))
+def calc_gravity_neo_phasing(G_val: float, delta_t: float, ecc: float, gamma: float, U: float, orbital_tilt: float) -> float:
+    inner = math.sqrt(math.sqrt((orbital_tilt**2 + 1.0) / math.sqrt(1.5 + math.sqrt(orbital_tilt**2 + 2.0))))
     _require_nonzero(inner, "gravity_neo_phasing inner")
     return 2.0 * G_val * delta_t * ecc * gamma * _poly_u_cubic(U) / ((_poly_u(U) ** 1.5) * inner)
 
@@ -1141,22 +1157,22 @@ def calc_bound_factor(n: float, delta_t: float, ecc: float, gamma: float, U: flo
     return n * delta_t * ecc * gamma * 14.0 / denom
 
 
-def calc_time_slip(n: float, gamma: float, ecc: float, f_dist: float, upsilon: float, U: float, jsun: float) -> float:
-    denom = 32.0 * (gamma * ecc * f_dist) ** 2 * _inner_frac(upsilon)
+def calc_time_slip(n: float, gamma: float, ecc: float, f_dist: float, orbital_tilt: float, U: float, jsun: float) -> float:
+    denom = 32.0 * (gamma * ecc * f_dist) ** 2 * _inner_frac(orbital_tilt)
     _require_nonzero(denom, "time_slip outer denominator")
     inner_fraction = math.sqrt(abs((7.0 ** 4) * _poly_u(U) / denom)) / n
     _require_nonzero(inner_fraction, "time_slip inner fraction")
-    inner_sqrt = math.sqrt(math.sqrt(math.sqrt(upsilon**2 + 1.0) / math.sqrt(1.5 + math.sqrt(upsilon**2 + 2.0))))
+    inner_sqrt = math.sqrt(math.sqrt(math.sqrt(orbital_tilt**2 + 1.0) / math.sqrt(1.5 + math.sqrt(orbital_tilt**2 + 2.0))))
     return abs(inner_sqrt * (jsun / (gamma * ecc * f_dist)) * math.sqrt(_poly_u(U)) / inner_fraction)
 
 
-def calc_lapse_factor(n: float, delta_t: float, gamma: float, ecc: float, f_dist: float, upsilon: float, U: float, jsun: float) -> float:
+def calc_lapse_factor(n: float, delta_t: float, gamma: float, ecc: float, f_dist: float, orbital_tilt: float, U: float, jsun: float) -> float:
     outer = 32.0 * (gamma * ecc * f_dist) ** 2
     _require_nonzero(outer, "lapse_factor outer denominator")
-    inner_sqrt = math.sqrt(math.sqrt((upsilon**2 + 1.0) / math.sqrt(1.5 + math.sqrt(upsilon**2 + 2.0))))
+    inner_sqrt = math.sqrt(math.sqrt((orbital_tilt**2 + 1.0) / math.sqrt(1.5 + math.sqrt(orbital_tilt**2 + 2.0))))
     denom_jsun = inner_sqrt * (jsun / (gamma * ecc * f_dist)) * math.sqrt(_poly_u(U))
     _require_nonzero(denom_jsun, "lapse_factor jsun denominator")
-    ratio = math.sqrt(abs(((7.0 ** 4) * _poly_u(U) / outer) * _inner_frac(upsilon)))
+    ratio = math.sqrt(abs(((7.0 ** 4) * _poly_u(U) / outer) * _inner_frac(orbital_tilt)))
     return (delta_t * ratio / n) / denom_jsun
 
 
@@ -1226,7 +1242,7 @@ def evaluate_hypothesis(neo: NEOObject) -> HypothesisTerms:
         selected_dist = None
 
     delta_t = elems.period_days * SECONDS_PER_DAY
-    upsilon = U / C_M_S
+    orbital_tilt = _orbital_tilt_parameter_rad(elems.inclination_deg)
     ecc = elems.eccentricity
     f_dist = (elems.aphelion_au - elems.perihelion_au) * AU_M
     jsun = elems.perihelion_au * AU_M
@@ -1238,7 +1254,8 @@ def evaluate_hypothesis(neo: NEOObject) -> HypothesisTerms:
         gamma_rule=gamma_rule,
         delta_t_s=delta_t,
         orbital_speed_m_s=U,
-        upsilon_v_over_c=upsilon,
+        orbital_tilt_rad=orbital_tilt,
+        orbital_tilt_deg=abs(float(elems.inclination_deg)),
         eccentricity=ecc,
         focal_distance_m=f_dist,
         perihelion_m=jsun,
@@ -1247,21 +1264,21 @@ def evaluate_hypothesis(neo: NEOObject) -> HypothesisTerms:
     )
 
     high_jsun = _range_stats(calc_jsuncrit(n, delta_t, ecc, f_dist, gamma, U) for n in N_RANGE_HIGH)
-    low_tnorm = _range_stats(calc_time_norm(n, gamma, ecc, f_dist, upsilon, U) for n in N_RANGE_LOW)
-    low_tslip = _range_stats(calc_trajectory_slip(n, gamma, ecc, f_dist, upsilon, U) for n in N_RANGE_LOW)
+    low_tnorm = _range_stats(calc_time_norm(n, gamma, ecc, f_dist, orbital_tilt, U) for n in N_RANGE_LOW)
+    low_tslip = _range_stats(calc_trajectory_slip(n, gamma, ecc, f_dist, orbital_tilt, U) for n in N_RANGE_LOW)
     high_tprec = _range_stats(calc_trajectory_precession(n, delta_t, ecc, gamma, jsun, U) for n in N_RANGE_HIGH)
     high_bfac = _range_stats(calc_bound_factor(n, delta_t, ecc, gamma, U) for n in N_RANGE_HIGH)
-    low_time_slip = _range_stats(calc_time_slip(n, gamma, ecc, f_dist, upsilon, U, jsun) for n in N_RANGE_LOW)
-    low_lfac = _range_stats(calc_lapse_factor(n, delta_t, gamma, ecc, f_dist, upsilon, U, jsun) for n in N_RANGE_LOW)
+    low_time_slip = _range_stats(calc_time_slip(n, gamma, ecc, f_dist, orbital_tilt, U, jsun) for n in N_RANGE_LOW)
+    low_lfac = _range_stats(calc_lapse_factor(n, delta_t, gamma, ecc, f_dist, orbital_tilt, U, jsun) for n in N_RANGE_LOW)
 
     jcrit = high_jsun.median
     tnorm = low_tnorm.median
-    tcause = calc_time_cause(gamma, ecc, f_dist, upsilon, U, jsun)
-    acinv = calc_acceleration_cause_inverse(gamma, ecc, f_dist, U, jsun, upsilon)
+    tcause = calc_time_cause(gamma, ecc, f_dist, orbital_tilt, U, jsun)
+    acinv = calc_acceleration_cause_inverse(gamma, ecc, f_dist, U, jsun, orbital_tilt)
     tslp = low_tslip.median
     tprec = high_tprec.median
-    neoph = calc_neo_phasing(U, upsilon, delta_t, ecc, gamma)
-    gneoph = calc_gravity_neo_phasing(G_SI, delta_t, ecc, gamma, U, upsilon)
+    neoph = calc_neo_phasing(U, orbital_tilt, delta_t, ecc, gamma)
+    gneoph = calc_gravity_neo_phasing(G_SI, delta_t, ecc, gamma, U, orbital_tilt)
     bfac = high_bfac.median
     prat = jsun / f_dist
     timeslip = low_time_slip.median
@@ -1286,7 +1303,7 @@ def evaluate_hypothesis(neo: NEOObject) -> HypothesisTerms:
     likelihood_raw = (lfac / s4) / prat
     likelihood_unit = _unit_interval_from_positive(likelihood_raw)
 
-    gi_n = gamma * (jsun * U) / (1.0 + upsilon * upsilon)
+    gi_n = gamma * (jsun * U) / (1.0 + orbital_tilt * orbital_tilt)
     specific_energy = 0.5 * U * U - GM_SUN_M3_S2 / jsun
     oi_n = (specific_energy**4) * (jsun * U) ** 2 * (gamma**2) - 1.0
     cascade = _oi_cascade(specific_energy, jsun * U, gamma, terms=9)
@@ -3138,6 +3155,7 @@ def _write_publication_tables(
     geo_h_gkm2_s = np.asarray(meta["geo_ang_mom_au2_d"], dtype=float) * au2_d_to_gkm2_s
     helio_h_gkm2_s = np.linalg.norm(np.asarray(meta["helio_h_vec_au2_d"], dtype=float), axis=1) * au2_d_to_gkm2_s
     helio_energy_mj_kg = np.asarray(meta["helio_specific_energy_m2_s2"], dtype=float) / 1.0e6
+    helio_orbital_tilt_deg = np.degrees(np.asarray(meta["helio_orbital_tilt_rad"], dtype=float))
     geo_xy_mkm = np.asarray(meta["geo_pos_au"], dtype=float)[:, :2] * AU_KM / 1.0e6
 
     orbital_rows: list[dict[str, Any]] = []
@@ -3159,6 +3177,7 @@ def _write_publication_tables(
                 "heliocentric_acceleration_mm_s2": float(helio_accel_mm_s2[i]),
                 "geo_specific_angular_momentum_gkm2_s": float(geo_h_gkm2_s[i]),
                 "helio_specific_angular_momentum_gkm2_s": float(helio_h_gkm2_s[i]),
+                "heliocentric_orbital_tilt_deg": float(helio_orbital_tilt_deg[i]),
                 "heliocentric_eccentricity_inst": float(meta["helio_eccentricity_inst"][i]),
                 "helio_specific_energy_mj_kg": float(helio_energy_mj_kg[i]),
                 "geocentric_x_million_km": float(geo_xy_mkm[i, 0]),
@@ -3187,6 +3206,8 @@ def _write_publication_tables(
                 "jd_tdb": float(jd[i]),
                 "calendar_tdb": calendar[i],
                 "years_from_start": float(t_year[i]),
+                "orbital_tilt_rad": float(hypothesis.inputs.orbital_tilt_rad),
+                "orbital_tilt_deg": float(hypothesis.inputs.orbital_tilt_deg),
                 "gi_log10_abs": float(meta["gi_log"][i]),
                 "oi_log10_abs": float(meta["oi_log"][i]),
                 "jsuncritical_low": float(_pdf("jsuncritical_low")[i]),
@@ -3479,6 +3500,7 @@ def _hypothesis_cascade_clone_score(samples: Any, labels: list[str], nominal: di
 
     e = np.clip(col("e", nominal["e"]), 1.0e-8, 0.985)
     q = np.maximum(col("q", nominal["q"]), 1.0e-8)
+    orbital_tilt = np.maximum(np.radians(np.abs(col("i", nominal.get("i", 0.0)))), 1.0e-12)
     a_au = q / np.maximum(1.0 - e, 1.0e-8)
     r_m = np.linalg.norm(np.asarray(positions_au, dtype=float), axis=1) * AU_M
     a_m = a_au * AU_M
@@ -3486,8 +3508,7 @@ def _hypothesis_cascade_clone_score(samples: Any, labels: list[str], nominal: di
     speed_m_s = np.sqrt(speed_sq)
     j_m2_s = np.sqrt(np.maximum(GM_SUN_M3_S2 * a_m * (1.0 - e * e), 0.0))
     energy = 0.5 * speed_sq - GM_SUN_M3_S2 / np.maximum(r_m, 1e-300)
-    upsilon = speed_m_s / C_M_S
-    gi_n = gamma * j_m2_s / (1.0 + upsilon * upsilon)
+    gi_n = gamma * j_m2_s / (1.0 + orbital_tilt * orbital_tilt)
     oi_n = (energy**4) * (j_m2_s**2) * (gamma**2) - 1.0
     cascade_first = 4.0 * (j_m2_s * j_m2_s) * (gamma * gamma) * (energy**3)
     a1 = np.abs(col("A1", nominal.get("A1", 0.0)))
@@ -3799,9 +3820,9 @@ def _cascade_acceleration_au_d2(
     r_m = max(float(np.linalg.norm(r)) * AU_M, 1e-300)
     j_m2_s = float(np.linalg.norm(np.cross(r, v))) * (AU_M * AU_M) / SECONDS_PER_DAY
     gamma = hypothesis.inputs.gamma_ratio
-    upsilon = v_m_s / C_M_S
+    orbital_tilt = _orbital_tilt_from_state_rad(r, v)
     energy = 0.5 * v_m_s * v_m_s - GM_SUN_M3_S2 / r_m
-    gi_n = gamma * j_m2_s / (1.0 + upsilon * upsilon)
+    gi_n = gamma * j_m2_s / (1.0 + orbital_tilt * orbital_tilt)
     oi_n = (energy**4) * (j_m2_s**2) * (gamma**2) - 1.0
     cascade_first = 4.0 * (j_m2_s * j_m2_s) * (gamma * gamma) * (energy**3)
     score = (
@@ -6701,7 +6722,7 @@ def _write_dynamics_plots(
     pdf = meta.get("pdf_arrays", {})
     diagnostic_items = [
         ("gamma", abs(float(hypothesis.inputs.gamma_ratio))),
-        ("v/c", abs(float(hypothesis.inputs.upsilon_v_over_c))),
+        ("tilt rad", abs(float(hypothesis.inputs.orbital_tilt_rad))),
         ("Seqcr", abs(float(hypothesis.seqcr))),
         ("TrajLoss", abs(float(hypothesis.trajectory_loss))),
         ("GI_N", abs(float(hypothesis.gi_n_raw))),
@@ -7540,9 +7561,14 @@ def _build_ml_feature_matrix(
     v_helio_m_s = v_helio_au_d * AU_M / SECONDS_PER_DAY
     r_helio_m = r_helio_au * AU_M
     j_helio_m2_s = j_helio_au2_d * (AU_M * AU_M) / SECONDS_PER_DAY
-    upsilon = v_helio_m_s / C_M_S
+    cos_helio_tilt = np.clip(
+        helio_h_vec_au2_d[:, 2] / np.maximum(j_helio_au2_d, 1e-300),
+        -1.0,
+        1.0,
+    )
+    helio_orbital_tilt_rad = np.maximum(np.abs(np.arccos(cos_helio_tilt)), 1.0e-12)
     gamma = hypothesis.inputs.gamma_ratio
-    gi_n = gamma * j_helio_m2_s / (1.0 + upsilon * upsilon)
+    gi_n = gamma * j_helio_m2_s / (1.0 + helio_orbital_tilt_rad * helio_orbital_tilt_rad)
     energy = 0.5 * v_helio_m_s * v_helio_m_s - GM_SUN_M3_S2 / np.maximum(r_helio_m, 1e-300)
     oi_n = (energy**4) * (j_helio_m2_s**2) * (gamma**2) - 1.0
 
@@ -7610,21 +7636,21 @@ def _build_ml_feature_matrix(
     prat = jsun_obj / max(f_dist, 1e-300)
     scale = float(PDF_SCALING["scale"])
 
-    for U in v_helio_m_s:
+    for idx, U in enumerate(v_helio_m_s):
         try:
             Uf = float(U)
-            up = Uf / C_M_S
             high_jsun = _range_stats(calc_jsuncrit(k, delta_t, ecc, f_dist, gamma, Uf) for k in N_RANGE_HIGH)
-            low_tnorm = _range_stats(calc_time_norm(k, gamma, ecc, f_dist, up, Uf) for k in N_RANGE_LOW)
-            low_tslip = _range_stats(calc_trajectory_slip(k, gamma, ecc, f_dist, up, Uf) for k in N_RANGE_LOW)
+            tilt = float(helio_orbital_tilt_rad[idx])
+            low_tnorm = _range_stats(calc_time_norm(k, gamma, ecc, f_dist, tilt, Uf) for k in N_RANGE_LOW)
+            low_tslip = _range_stats(calc_trajectory_slip(k, gamma, ecc, f_dist, tilt, Uf) for k in N_RANGE_LOW)
             high_tprec = _range_stats(calc_trajectory_precession(k, delta_t, ecc, gamma, jsun_obj, Uf) for k in N_RANGE_HIGH)
             high_bfac = _range_stats(calc_bound_factor(k, delta_t, ecc, gamma, Uf) for k in N_RANGE_HIGH)
-            low_time_slip = _range_stats(calc_time_slip(k, gamma, ecc, f_dist, up, Uf, jsun_obj) for k in N_RANGE_LOW)
-            low_lfac = _range_stats(calc_lapse_factor(k, delta_t, gamma, ecc, f_dist, up, Uf, jsun_obj) for k in N_RANGE_LOW)
-            tcause = calc_time_cause(gamma, ecc, f_dist, up, Uf, jsun_obj)
-            acinv = calc_acceleration_cause_inverse(gamma, ecc, f_dist, Uf, jsun_obj, up)
-            neoph = calc_neo_phasing(Uf, up, delta_t, ecc, gamma)
-            gneoph = calc_gravity_neo_phasing(G_SI, delta_t, ecc, gamma, Uf, up)
+            low_time_slip = _range_stats(calc_time_slip(k, gamma, ecc, f_dist, tilt, Uf, jsun_obj) for k in N_RANGE_LOW)
+            low_lfac = _range_stats(calc_lapse_factor(k, delta_t, gamma, ecc, f_dist, tilt, Uf, jsun_obj) for k in N_RANGE_LOW)
+            tcause = calc_time_cause(gamma, ecc, f_dist, tilt, Uf, jsun_obj)
+            acinv = calc_acceleration_cause_inverse(gamma, ecc, f_dist, Uf, jsun_obj, tilt)
+            neoph = calc_neo_phasing(Uf, tilt, delta_t, ecc, gamma)
+            gneoph = calc_gravity_neo_phasing(G_SI, delta_t, ecc, gamma, Uf, tilt)
             s1, s2, s3, s4, s5, trajectory_loss, seqcr = _sequence_terms(
                 low_tslip.median,
                 high_tprec.median,
@@ -7745,6 +7771,7 @@ def _build_ml_feature_matrix(
         ("helio_specific_energy_m2_s2", energy),
         ("helio_eccentricity_inst", helio_ecc_inst),
         ("helio_sma_inst_au", helio_sma_inst_au),
+        ("helio_orbital_tilt_rad", helio_orbital_tilt_rad),
         ("cos_geo_helio", cos_geo_helio),
         ("log_helio_j", _safe_log10_abs(j_helio_m2_s)),
         ("log_gi_n", _safe_log10_abs(gi_n)),
@@ -7799,6 +7826,7 @@ def _build_ml_feature_matrix(
         "helio_ecc_vec": helio_ecc_vec,
         "helio_eccentricity_inst": helio_ecc_inst,
         "helio_sma_inst_au": helio_sma_inst_au,
+        "helio_orbital_tilt_rad": helio_orbital_tilt_rad,
         "cos_geo_helio": cos_geo_helio,
         "gi_log": _safe_log10_abs(gi_n),
         "oi_log": _safe_log10_abs(oi_n),
@@ -9503,7 +9531,8 @@ def print_report(report: AnalysisReport) -> None:
     print(f"  gamma:                  {hyp.inputs.gamma_ratio:.12g}")
     print(f"  U speed source/value:   {hyp.inputs.selected_approach_date or 'SBDB period-derived mean'}; "
           f"{hyp.inputs.orbital_speed_m_s:.9g} m/s")
-    print(f"  upsilon=v/c:            {hyp.inputs.upsilon_v_over_c:.9e}")
+    print(f"  orbital tilt parameter: {hyp.inputs.orbital_tilt_rad:.9e} rad "
+          f"({hyp.inputs.orbital_tilt_deg:.9g} deg)")
     print(f"  Seqcr / TrajLoss:       {hyp.seqcr:.9e} / {hyp.trajectory_loss:.9e}")
     print(f"  raw ecc/SMA output:     e={hyp.new_eccentricity_raw:.9e}, "
           f"a={hyp.new_semi_major_axis_m / AU_M:.9e} au")

@@ -26,6 +26,56 @@ def test_classifier_boundaries() -> None:
     assert neo.classify_neo_group(1.4, 1.31, 2.0) == "NON_NEO"
 
 
+def test_hypothesis_v_parameter_is_orbital_tilt_not_speed_ratio() -> None:
+    elements = neo.OrbitElements(
+        eccentricity=0.19,
+        semi_major_axis_au=0.922,
+        perihelion_au=0.746,
+        inclination_deg=3.0,
+        node_deg=None,
+        peri_arg_deg=None,
+        mean_anomaly_deg=None,
+        period_days=323.6,
+        aphelion_au=1.098,
+        moid_au=0.00036,
+        epoch_jd=None,
+        orbit_id="fixture",
+        condition_code="0",
+    )
+    close = neo.CloseApproach(
+        calendar_date_tdb="A.D. 2029-Apr-13 21:46",
+        jd_tdb=2462240.4,
+        distance_au=0.000254,
+        distance_min_au=None,
+        distance_max_au=None,
+        v_rel_km_s=30.0,
+        v_inf_km_s=None,
+        t_sigma=None,
+        orbit_id=None,
+    )
+    obj = neo.NEOObject(
+        designation="fixture",
+        fullname="fixture",
+        spkid=None,
+        orbit_class_code="ATE",
+        orbit_class_name=None,
+        neo=True,
+        pha=True,
+        elements=elements,
+        physical=neo.PhysicalParameters(),
+        close_approaches=[close],
+        sentry=neo.SentryStatus(active=False),
+        sources=[],
+    )
+
+    hyp = neo.evaluate_hypothesis(obj)
+
+    assert hyp.inputs.orbital_tilt_rad == pytest.approx(math.radians(elements.inclination_deg))
+    assert hyp.inputs.orbital_tilt_deg == pytest.approx(elements.inclination_deg)
+    assert hyp.inputs.orbital_tilt_rad != pytest.approx(close.v_rel_km_s * 1000.0 / neo.C_M_S)
+    assert not hasattr(hyp.inputs, "upsilon_v_over_c")
+
+
 def test_horizons_vector_csv_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {
         "signature": {"version": "fixture", "source": "JPL"},
