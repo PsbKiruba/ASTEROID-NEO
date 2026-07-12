@@ -82,6 +82,9 @@ class BenchmarkThresholds:
     tier_c_required_preforecast_gate_status: str = "accepted"
     tier_c_required_trust_status: str = "accepted"
     tier_c_od_covariance_width90_km_max: float = 1.0e9
+    tier_c_required_branch_ambiguity_status: str = "accepted"
+    tier_c_branch_position_spread_km_max: float = 250_000.0
+    tier_c_branch_velocity_spread_m_s_max: float = 2.0
     tier_c_require_cad_anchor: bool = True
     tier_c_require_sensitivity_drift: bool = True
     sensitivity_rmse_relative_drift_max: float = 0.15
@@ -646,12 +649,20 @@ def _report_row(bundle: Path) -> dict[str, Any]:
         "astrometry_fit_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_rms_arcsec")),
         "astrometry_fit_holdout_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_holdout_rms_arcsec")),
         "astrometry_preforecast_gate_status": str(diagnostics.get("astrometry_preforecast_gate_status", "")),
+        "astrometry_branch_ambiguity_status": str(diagnostics.get("astrometry_branch_ambiguity_status", "")),
+        "astrometry_branch_accepted_count": _int_or_zero(diagnostics.get("astrometry_branch_accepted_count", 0)),
+        "astrometry_branch_cutoff_position_spread_km": _float_or_nan(diagnostics.get("astrometry_branch_cutoff_position_spread_km")),
+        "astrometry_branch_cutoff_velocity_spread_m_s": _float_or_nan(diagnostics.get("astrometry_branch_cutoff_velocity_spread_m_s")),
         "tier_c_forecast_trust_status": str(diagnostics.get("tier_c_forecast_trust_status", "")),
         "tier_c_forecast_rmse_gate_status": str(diagnostics.get("tier_c_forecast_rmse_gate_status", "")),
         "tier_c_cad_anchor_gate_status": str(diagnostics.get("tier_c_cad_anchor_gate_status", "")),
         "tier_c_nearest_cad_gate_status": str(diagnostics.get("tier_c_nearest_cad_gate_status", "")),
         "tier_c_sensitivity_rmse_gate_status": str(diagnostics.get("tier_c_sensitivity_rmse_gate_status", "")),
         "tier_c_sensitivity_cad_anchor_gate_status": str(diagnostics.get("tier_c_sensitivity_cad_anchor_gate_status", "")),
+        "tier_c_branch_ambiguity_gate_status": str(diagnostics.get("tier_c_branch_ambiguity_gate_status", "")),
+        "tier_c_forecast_gate_failures": ", ".join(diagnostics.get("tier_c_forecast_gate_failures", []))
+        if isinstance(diagnostics.get("tier_c_forecast_gate_failures"), list)
+        else str(diagnostics.get("tier_c_forecast_gate_failures", "")),
         "od_covariance_forecast_status": str(diagnostics.get("od_covariance_forecast_status", "")),
         "od_covariance_width90_km_median_validation": _float_or_nan(diagnostics.get("od_covariance_width90_km_median_validation")),
         "cad_anchor_required": cad_anchor_required,
@@ -894,6 +905,39 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                         row.get("astrometry_preforecast_gate_status", ""),
                         thresholds.tier_c_required_preforecast_gate_status,
                         bool(row.get("astrometry_preforecast_gate_status", "") == thresholds.tier_c_required_preforecast_gate_status),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_branch_ambiguity_status",
+                        row.get("astrometry_branch_ambiguity_status", ""),
+                        thresholds.tier_c_required_branch_ambiguity_status,
+                        bool(row.get("astrometry_branch_ambiguity_status", "") == thresholds.tier_c_required_branch_ambiguity_status),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_branch_position_spread",
+                        row.get("astrometry_branch_cutoff_position_spread_km", float("nan")),
+                        thresholds.tier_c_branch_position_spread_km_max,
+                        _pass_metric(
+                            float(row.get("astrometry_branch_cutoff_position_spread_km", float("nan"))),
+                            thresholds.tier_c_branch_position_spread_km_max,
+                        ),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_branch_velocity_spread",
+                        row.get("astrometry_branch_cutoff_velocity_spread_m_s", float("nan")),
+                        thresholds.tier_c_branch_velocity_spread_m_s_max,
+                        _pass_metric(
+                            float(row.get("astrometry_branch_cutoff_velocity_spread_m_s", float("nan"))),
+                            thresholds.tier_c_branch_velocity_spread_m_s_max,
+                        ),
                     ),
                     _check(
                         scope,
@@ -1142,8 +1186,16 @@ def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: Bench
             or ((not cad_required and not _finite(cad_rmse)) or (_finite(sensitivity_cad) and sensitivity_cad <= thresholds.sensitivity_cad_anchor_rmse_relative_drift_max))
         )
         preforecast_ok = str(row.get("astrometry_preforecast_gate_status", "")) == thresholds.tier_c_required_preforecast_gate_status
+        branch_status_ok = str(row.get("astrometry_branch_ambiguity_status", "")) == thresholds.tier_c_required_branch_ambiguity_status
+        branch_position = float(row.get("astrometry_branch_cutoff_position_spread_km", float("nan")))
+        branch_velocity = float(row.get("astrometry_branch_cutoff_velocity_spread_m_s", float("nan")))
+        branch_position_ok = _finite(branch_position) and branch_position <= thresholds.tier_c_branch_position_spread_km_max
+        branch_velocity_ok = _finite(branch_velocity) and branch_velocity <= thresholds.tier_c_branch_velocity_spread_m_s_max
         trust_ok = bool(
             preforecast_ok
+            and branch_status_ok
+            and branch_position_ok
+            and branch_velocity_ok
             and forecast_rmse_ok
             and cad_anchor_ok
             and nearest_cad_ok
@@ -1152,6 +1204,7 @@ def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: Bench
             and sensitivity_cad_ok
         )
         row["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_ok else "rejected"
+        row["tier_c_branch_ambiguity_gate_status"] = "accepted" if branch_status_ok and branch_position_ok and branch_velocity_ok else "rejected"
         if cad_required:
             row["tier_c_cad_anchor_gate_status"] = "accepted" if cad_anchor_ok else "rejected"
             row["tier_c_nearest_cad_gate_status"] = "accepted" if nearest_cad_ok else "rejected"
@@ -1166,10 +1219,25 @@ def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: Bench
             if not cad_required
             else "missing-or-rejected"
         )
+        gate_failures: list[str] = []
+        if not preforecast_ok:
+            gate_failures.append("astrometry preforecast")
+        if not branch_status_ok or not branch_position_ok or not branch_velocity_ok:
+            gate_failures.append("range-branch ambiguity")
+        if not forecast_rmse_ok:
+            gate_failures.append("global forecast RMSE")
+        if not cad_anchor_ok:
+            gate_failures.append("CAD-anchor RMSE")
+        if not nearest_cad_ok:
+            gate_failures.append("nearest-CAD error")
+        if not sensitivity_count_ok or not sensitivity_rmse_ok:
+            gate_failures.append("sensitivity RMSE drift")
+        if not sensitivity_count_ok or not sensitivity_cad_ok:
+            gate_failures.append("sensitivity CAD-anchor drift")
+        row["tier_c_forecast_gate_failures"] = ", ".join(gate_failures)
         if not trust_ok:
             row["tier_c_forecast_trust_status"] = "rejected-forecast-gates"
-            if str(row.get("trust_claim", "")).startswith("independent-style forecast"):
-                row["trust_claim"] = "not forecast evidence; benchmark evaluator rejected Tier C forecast gates"
+            row["trust_claim"] = "not forecast evidence; Tier C gate rejected: " + ", ".join(gate_failures)
         else:
             row["tier_c_forecast_trust_status"] = thresholds.tier_c_required_trust_status
             row["trust_claim"] = "independent-style forecast after astrometry, forecast, CAD, and sensitivity gates"

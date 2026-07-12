@@ -4893,9 +4893,10 @@ def _fit_pre_cutoff_astrometric_state(
     short_mask = sparse_tail_mask(train_mask, min_count=min(train_count, 6), max_count=min(train_count, 10), max_span_days=10.0)
     multi_mask = sparse_tail_mask(train_mask, min_count=min(train_count, 12), max_count=min(train_count, 24), max_span_days=60.0)
     coarse_results: list[tuple[float, Any, Any, int]] = []
+    final_candidate_records: list[dict[str, Any]] = []
     best_result = None
     best_scale = None
-    best_cost = float("inf")
+    best_score = float("inf")
     if fit_integrator_method == "RK4":
         short_pass_nfev = max(8, min(int(fit_max_nfev), 18))
         multi_pass_nfev = max(10, min(int(fit_max_nfev), 30))
@@ -4960,8 +4961,29 @@ def _fit_pre_cutoff_astrometric_state(
         candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
         candidate.x = current
         coarse_results.append((candidate_cost, candidate, seed_scale, total_nfev))
-    final_refined_seed_count = min(2, len(coarse_results))
-    for _, candidate, seed_scale, _ in sorted(coarse_results, key=lambda row: row[0])[:final_refined_seed_count]:
+    def angular_quality_from_values(values: Any, mask: Any) -> float:
+        mask_arr = np.asarray(mask, dtype=bool)
+        if int(np.count_nonzero(mask_arr)) == 0:
+            return float("nan")
+        selected = np.asarray(values, dtype=float)[mask_arr]
+        return float(np.sqrt(np.mean(selected * selected)))
+
+    def preforecast_candidate_score(state: Any, fit_quality_mask: Any) -> tuple[float, float, float, float]:
+        angular_values = angular_residual_arcsec(state)
+        fit_rms = angular_quality_from_values(angular_values, fit_quality_mask)
+        holdout_rms = angular_quality_from_values(angular_values, holdout_mask)
+        if math.isfinite(holdout_rms):
+            score = max(fit_rms, 0.0) + 1.5 * max(holdout_rms, 0.0)
+        else:
+            score = max(fit_rms, 0.0)
+        all_rms = float(np.sqrt(np.mean(angular_values * angular_values)))
+        return float(score), float(fit_rms), float(holdout_rms), float(all_rms)
+
+    final_refined_seed_count = min(max(2, min(4, int(max_seed_candidates))), len(coarse_results))
+    for candidate_rank, (_, candidate, seed_scale, _) in enumerate(
+        sorted(coarse_results, key=lambda row: row[0])[:final_refined_seed_count],
+        start=1,
+    ):
         candidate = least_squares(
             residuals_for(
                 fit_mask,
@@ -4983,10 +5005,29 @@ def _fit_pre_cutoff_astrometric_state(
             atol_override=polish_fit_atol,
         )(candidate.x)
         candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
-        if candidate_cost < best_cost:
+        candidate_score, candidate_fit_rms, candidate_holdout_rms, candidate_all_rms = preforecast_candidate_score(
+            candidate.x,
+            fit_mask,
+        )
+        final_candidate_records.append(
+            {
+                "rank": int(candidate_rank),
+                "score": float(candidate_score),
+                "fit_rms_arcsec": float(candidate_fit_rms),
+                "holdout_rms_arcsec": float(candidate_holdout_rms),
+                "all_obs_rms_arcsec": float(candidate_all_rms),
+                "least_squares_cost": float(candidate_cost),
+                "success": bool(candidate.success),
+                "status": int(candidate.status),
+                "nfev": int(candidate.nfev),
+                "state": np.asarray(candidate.x, dtype=float),
+                "scale": seed_scale,
+            }
+        )
+        if candidate_score < best_score:
             best_result = candidate
             best_scale = seed_scale
-            best_cost = candidate_cost
+            best_score = candidate_score
     if best_result is None or best_scale is None:
         raise SourceError("Tier C observation-only OD multistart fit produced no candidate result")
     result = best_result
@@ -5055,7 +5096,109 @@ def _fit_pre_cutoff_astrometric_state(
         and holdout_rms_arcsec <= od_gate_rms_limit_arcsec
     )
     od_fit_gate_passed = math.isfinite(retained_rms_arcsec) and retained_rms_arcsec <= od_gate_rms_limit_arcsec
-    od_preforecast_gate_passed = bool(od_fit_gate_passed and od_holdout_gate_passed)
+    branch_position_spread_limit_km = 250_000.0
+    branch_velocity_spread_limit_m_s = 2.0
+    branch_candidate_rows: list[dict[str, Any]] = []
+    branch_cutoff_states: list[Any] = []
+    branch_fit_states: list[Any] = []
+
+    def add_branch_candidate(
+        *,
+        rank: int,
+        state: Any,
+        score: float,
+        fit_rms: float,
+        holdout_rms: float,
+        all_rms: float,
+        source: str,
+    ) -> None:
+        state_arr = np.asarray(state, dtype=float)
+        if state_arr.shape != (6,) or not np.all(np.isfinite(state_arr)):
+            return
+        if any(float(np.linalg.norm(state_arr - existing)) < 1.0e-10 for existing in branch_fit_states):
+            return
+        branch_fit_states.append(state_arr)
+        fit_ok = math.isfinite(float(fit_rms)) and float(fit_rms) <= od_gate_rms_limit_arcsec
+        holdout_ok = (not math.isfinite(float(holdout_rms))) or float(holdout_rms) <= od_gate_rms_limit_arcsec
+        cutoff_status = "not-run"
+        cutoff_state = np.full(6, float("nan"), dtype=float)
+        if fit_ok and holdout_ok:
+            try:
+                cutoff_state = np.asarray(propagate_from_fit_epoch(state_arr, float(cutoff_jd)), dtype=float)
+                cutoff_status = "ok" if cutoff_state.shape == (6,) and np.all(np.isfinite(cutoff_state)) else "non-finite"
+            except Exception as exc:
+                cutoff_status = f"failed: {exc}"
+        accepted_for_spread = bool(fit_ok and holdout_ok and cutoff_status == "ok")
+        if accepted_for_spread:
+            branch_cutoff_states.append(cutoff_state)
+        branch_candidate_rows.append(
+            {
+                "rank": int(rank),
+                "source": source,
+                "score": float(score),
+                "fit_rms_arcsec": float(fit_rms),
+                "holdout_rms_arcsec": float(holdout_rms),
+                "all_obs_rms_arcsec": float(all_rms),
+                "fit_gate_accepted": bool(fit_ok),
+                "holdout_gate_accepted": bool(holdout_ok),
+                "cutoff_propagation_status": cutoff_status,
+                "accepted_for_branch_spread": accepted_for_spread,
+                "fit_epoch_state_norm_au": float(np.linalg.norm(state_arr[:3])),
+                "fit_epoch_velocity_norm_au_d": float(np.linalg.norm(state_arr[3:])),
+                "cutoff_state_norm_au": float(np.linalg.norm(cutoff_state[:3])) if cutoff_status == "ok" else float("nan"),
+                "cutoff_velocity_norm_au_d": float(np.linalg.norm(cutoff_state[3:])) if cutoff_status == "ok" else float("nan"),
+            }
+        )
+
+    add_branch_candidate(
+        rank=0,
+        state=fit_state,
+        score=best_score,
+        fit_rms=retained_rms_arcsec,
+        holdout_rms=holdout_rms_arcsec,
+        all_rms=all_obs_rms_arcsec,
+        source="selected_after_outlier_rejection",
+    )
+    for record in sorted(final_candidate_records, key=lambda row: float(row.get("score", float("inf")))):
+        add_branch_candidate(
+            rank=int(record.get("rank", len(branch_candidate_rows) + 1)),
+            state=record.get("state"),
+            score=float(record.get("score", float("nan"))),
+            fit_rms=float(record.get("fit_rms_arcsec", float("nan"))),
+            holdout_rms=float(record.get("holdout_rms_arcsec", float("nan"))),
+            all_rms=float(record.get("all_obs_rms_arcsec", float("nan"))),
+            source="pre_outlier_refined_candidate",
+        )
+    if len(branch_cutoff_states) >= 2:
+        branch_arr = np.asarray(branch_cutoff_states, dtype=float)
+        pos_diff = branch_arr[:, None, :3] - branch_arr[None, :, :3]
+        vel_diff = branch_arr[:, None, 3:] - branch_arr[None, :, 3:]
+        branch_position_spread_km = float(np.max(np.linalg.norm(pos_diff, axis=2)) * AU_KM)
+        branch_velocity_spread_m_s = float(np.max(np.linalg.norm(vel_diff, axis=2)) * AU_M / SECONDS_PER_DAY)
+        branch_reason = "multiple_pre_cutoff_branches_agree_at_cutoff"
+    else:
+        branch_position_spread_km = 0.0
+        branch_velocity_spread_m_s = 0.0
+        branch_reason = "single_accepted_branch_after_preforecast_gates"
+    branch_ambiguity_passed = bool(
+        len(branch_cutoff_states) < 2
+        or (
+            math.isfinite(branch_position_spread_km)
+            and branch_position_spread_km <= branch_position_spread_limit_km
+            and math.isfinite(branch_velocity_spread_m_s)
+            and branch_velocity_spread_m_s <= branch_velocity_spread_limit_m_s
+        )
+    )
+    branch_ambiguity_status = "accepted" if branch_ambiguity_passed else "rejected"
+    preforecast_gate_failures: list[str] = []
+    if not od_fit_gate_passed:
+        preforecast_gate_failures.append("fit RMS")
+    if not od_holdout_gate_passed:
+        preforecast_gate_failures.append("holdout RMS")
+    if not branch_ambiguity_passed:
+        preforecast_gate_failures.append("range-branch ambiguity")
+        branch_reason = "competing_pre_cutoff_branches_diverge_at_forecast_cutoff"
+    od_preforecast_gate_passed = bool(not preforecast_gate_failures)
     od_preforecast_gate_status = "accepted" if od_preforecast_gate_passed else "rejected"
     condition = float("nan")
     covariance_diag = [float("nan")] * 6
@@ -5225,9 +5368,19 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_fit_rejection_history": rejection_history,
         "astrometry_preforecast_gate_status": od_preforecast_gate_status,
         "astrometry_preforecast_gate_passed": bool(od_preforecast_gate_passed),
+        "astrometry_preforecast_gate_failures": preforecast_gate_failures,
         "astrometry_preforecast_gate_fit_rms_limit_arcsec": float(od_gate_rms_limit_arcsec),
         "astrometry_preforecast_gate_holdout_rms_limit_arcsec": float(od_gate_rms_limit_arcsec),
         "astrometry_holdout_validation_status": "accepted" if od_holdout_gate_passed else "rejected",
+        "astrometry_branch_ambiguity_status": branch_ambiguity_status,
+        "astrometry_branch_ambiguity_reason": branch_reason,
+        "astrometry_branch_candidate_count": int(len(branch_candidate_rows)),
+        "astrometry_branch_accepted_count": int(len(branch_cutoff_states)),
+        "astrometry_branch_cutoff_position_spread_km": float(branch_position_spread_km),
+        "astrometry_branch_cutoff_velocity_spread_m_s": float(branch_velocity_spread_m_s),
+        "astrometry_branch_cutoff_position_spread_limit_km": float(branch_position_spread_limit_km),
+        "astrometry_branch_cutoff_velocity_spread_limit_m_s": float(branch_velocity_spread_limit_m_s),
+        "astrometry_branch_candidate_summaries": branch_candidate_rows,
         "tier_c_forecast_trust_status": "accepted" if od_preforecast_gate_passed else "rejected-before-forecast-trust",
         "astrometry_light_time_model": "iterative_first_order_retarded_position",
         "astrometry_aberration_model": "first_order_observer_velocity_transverse_aberration",
@@ -6869,6 +7022,7 @@ def run_dynamical_propagation(
         sensitivity_cad_limit = 0.10
 
         preforecast_passed = bool(dyn_diag.get("astrometry_preforecast_gate_passed") is True)
+        branch_status = str(dyn_diag.get("astrometry_branch_ambiguity_status", ""))
         forecast_rmse_passed = bool(math.isfinite(rmse_km) and rmse_km <= forecast_rmse_limit_km)
         cad_anchor_rmse = dyn_diag.get("cad_anchor_integrated_rmse_km")
         cad_anchor_gate_passed = (
@@ -6898,7 +7052,17 @@ def run_dynamical_propagation(
 
         dyn_diag["tier_c_forecast_rmse_limit_km"] = float(forecast_rmse_limit_km)
         dyn_diag["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_passed else "rejected"
+        dyn_diag["tier_c_forecast_rmse_error_ratio"] = (
+            float(rmse_km / forecast_rmse_limit_km)
+            if math.isfinite(float(rmse_km)) and forecast_rmse_limit_km > 0.0
+            else float("nan")
+        )
         dyn_diag["tier_c_cad_anchor_rmse_limit_km"] = float(cad_anchor_rmse_limit_km)
+        dyn_diag["tier_c_cad_anchor_rmse_error_ratio"] = (
+            float(float(cad_anchor_rmse) / cad_anchor_rmse_limit_km)
+            if cad_anchor_rmse is not None and math.isfinite(float(cad_anchor_rmse)) and cad_anchor_rmse_limit_km > 0.0
+            else float("nan")
+        )
         dyn_diag["tier_c_cad_anchor_gate_status"] = (
             "not_applicable_no_scored_cad_anchors"
             if not scored_anchor_rows
@@ -6907,6 +7071,11 @@ def run_dynamical_propagation(
             else "rejected"
         )
         dyn_diag["tier_c_nearest_cad_error_limit_km"] = float(nearest_cad_error_limit_km)
+        dyn_diag["tier_c_nearest_cad_error_ratio"] = (
+            float(abs(float(cad_error)) / nearest_cad_error_limit_km)
+            if cad_error is not None and math.isfinite(float(cad_error)) and nearest_cad_error_limit_km > 0.0
+            else float("nan")
+        )
         dyn_diag["tier_c_nearest_cad_gate_status"] = (
             "not_applicable_no_scored_cad_anchors"
             if cad_error is None
@@ -6925,6 +7094,8 @@ def run_dynamical_propagation(
         gate_failures = []
         if not preforecast_passed:
             gate_failures.append("astrometry preforecast")
+        if branch_status == "rejected":
+            gate_failures.append("range-branch ambiguity")
         if not forecast_rmse_passed:
             gate_failures.append("global forecast RMSE")
         if not cad_anchor_gate_passed:
@@ -6938,6 +7109,16 @@ def run_dynamical_propagation(
         dyn_diag["tier_c_forecast_gate_failures"] = gate_failures
         all_trust_gates_passed = not gate_failures
         dyn_diag["tier_c_forecast_trust_status"] = "accepted" if all_trust_gates_passed else "rejected-forecast-gates"
+        if all_trust_gates_passed:
+            dyn_diag["tier_c_forecast_failure_mode"] = "none"
+        elif branch_status == "rejected":
+            dyn_diag["tier_c_forecast_failure_mode"] = "pre_cutoff_range_branch_ambiguity"
+        elif preforecast_passed and not forecast_rmse_passed:
+            dyn_diag["tier_c_forecast_failure_mode"] = "post_cutoff_divergence_after_accepted_astrometry"
+        elif not preforecast_passed:
+            dyn_diag["tier_c_forecast_failure_mode"] = "preforecast_astrometry_gate_rejected"
+        else:
+            dyn_diag["tier_c_forecast_failure_mode"] = "external_validation_gate_rejected"
         if all_trust_gates_passed:
             trust_claim = "independent-style forecast after astrometry, forecast, CAD, and sensitivity gates"
         else:

@@ -34,7 +34,7 @@ def _get_json(url: str, payload: dict[str, Any]) -> Any:
             "Content-Type": "application/json",
             "User-Agent": "asteroid-neo-tier-c/1.0 (+https://minorplanetcenter.net)",
         },
-        method="GET",
+        method="POST",
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read().decode("utf-8"))

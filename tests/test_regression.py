@@ -494,6 +494,10 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "astrometry_uses_horizons_seed": False,
             "astrometry_observer_geometry_models": ["fixture_topocentric"],
             "astrometry_covariance_calibration_status": "heldout_residual_inflated",
+            "astrometry_branch_ambiguity_status": "accepted",
+            "astrometry_branch_accepted_count": 2,
+            "astrometry_branch_cutoff_position_spread_km": 100.0,
+            "astrometry_branch_cutoff_velocity_spread_m_s": 0.01,
             "od_covariance_forecast_status": "ok",
             "od_covariance_width90_km_median_validation": 10.0,
             "sensitivity_sweep_count": 2,
@@ -527,6 +531,88 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
     checks = {check["check"] for check in threshold_report["checks"]}
     assert "tier_b_initial_state_source" in checks
     assert "tier_c_astrometry_fit_rms_arcsec" in checks
+    assert "tier_c_branch_ambiguity_status" in checks
+
+
+def test_benchmark_tier_c_rejects_branch_ambiguity(tmp_path: Path) -> None:
+    script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
+    bundle = tmp_path / "tier_c_branch_ambiguous"
+    bundle.mkdir()
+    report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
+    report["dynamics"]["numerical_diagnostics"].update(
+        {
+            "prediction_mode": "tier_c_astrometry_pre_cutoff_forecast",
+            "forecast_tier": "C",
+            "forecast_protocol": "pre_cutoff_astrometry_fit_forecast",
+            "initial_state_source": "pre_cutoff_astrometry_fit",
+            "state_refresh_count": 0,
+            "validation_sample_count": 4,
+            "forecast_lead_time_days": 10.0,
+            "future_object_state_use": "validation_only",
+            "object_state_reference_rows_available_to_integrator": 1,
+            "forecast_origin_leq_cutoff": True,
+            "astrometry_observation_count": 8,
+            "astrometry_fit_retained_count": 8,
+            "astrometry_fit_holdout_count": 2,
+            "astrometry_station_count": 2,
+            "astrometry_arc_days": 2.0,
+            "astrometry_fit_rms_arcsec": 0.5,
+            "astrometry_fit_holdout_rms_arcsec": 0.5,
+            "astrometry_preforecast_gate_status": "rejected",
+            "tier_c_forecast_trust_status": "accepted",
+            "tier_c_forecast_rmse_gate_status": "accepted",
+            "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
+            "astrometry_uses_horizons_seed": False,
+            "astrometry_observer_geometry_models": ["spice_itrf93_to_j2000_ecliptic"],
+            "astrometry_covariance_calibration_status": "heldout_residual_inflated",
+            "astrometry_branch_ambiguity_status": "rejected",
+            "astrometry_branch_accepted_count": 2,
+            "astrometry_branch_cutoff_position_spread_km": 900_000.0,
+            "astrometry_branch_cutoff_velocity_spread_m_s": 9.0,
+            "od_covariance_forecast_status": "ok",
+            "od_covariance_width90_km_median_validation": 10.0,
+            "sensitivity_sweep_count": 2,
+            "sensitivity_rmse_relative_drift": 0.01,
+            "sensitivity_cad_anchor_rmse_relative_drift": 0.01,
+        }
+    )
+    (bundle / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text(
+        json.dumps(
+            {
+                "independent_holdout_min_validation_samples": 4,
+                "independent_holdout_min_lead_days": 10.0,
+                "tier_c_min_astrometry_observations": 6,
+                "tier_c_min_astrometry_arc_days": 1.0,
+                "tier_c_required_observer_geometry_model": "spice_itrf93_to_j2000_ecliptic",
+                "tier_c_od_covariance_width90_km_max": 1000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--evaluate",
+            "--bundle",
+            str(bundle),
+            "--output-root",
+            str(tmp_path / "eval"),
+            "--thresholds",
+            str(thresholds),
+            "--allow-partial",
+        ],
+        check=False,
+    )
+    assert result.returncode == 2
+    threshold_report = json.loads((tmp_path / "eval" / "threshold_report.json").read_text(encoding="utf-8"))
+    failed = {check["check"] for check in threshold_report["checks"] if check["passed"] is False}
+    assert "tier_c_branch_ambiguity_status" in failed
+    assert "tier_c_branch_position_spread" in failed
+    assert "tier_c_branch_velocity_spread" in failed
+    assert "range-branch ambiguity" in threshold_report["rows"][0]["trust_claim"]
 
 
 def test_benchmark_runtime_guard_writes_failure_report(tmp_path: Path) -> None:

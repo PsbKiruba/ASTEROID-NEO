@@ -165,7 +165,8 @@ evaluation requires the configured full Apophis benchmark suite. Default Tier C 
 also require at least 30 total and retained astrometric observations, at least
 two stations, at least a 7-day arc, observation-only OD seeding, held-out
 covariance calibration, SPICE-generated observer geometry, an accepted
-pre-forecast astrometry holdout gate, accepted post-forecast RMSE trust gates,
+pre-forecast astrometry holdout gate, an accepted pre-cutoff branch-stability
+gate, accepted post-forecast RMSE trust gates,
 target-aware CAD-anchor availability, mandatory non-NaN sensitivity-drift
 metrics, and the existing forecast/CAD hard-error thresholds. Apophis is the
 only CAD-anchor-required benchmark target in the default suite.
@@ -192,6 +193,10 @@ the OD fit with the requested integrator instead of downgrading DOP853 to an RK4
 shortcut. Tier B and Tier C benchmark trust paths use a standard-force baseline
 with the hypothesis cascade/phasing disabled; the hypothesis layer remains a
 diagnostic, not part of the forecast trust claim. The default Tier C profile
+also propagates the best competing pre-cutoff OD branches to the forecast cutoff;
+if multiple low-residual branches diverge by more than the configured position or
+velocity spread limits, the preforecast gate is rejected as range-branch
+ambiguous before any future Horizons/CAD validation is considered. It also
 enforces a recent-arc guard (`--astrometry-max-arc-days 180`) so a sparse
 multi-year astrometry bundle fails fast before the expensive OD solve; use a
 denser pre-cutoff bundle or deliberately relax that guard for a slower long-arc
