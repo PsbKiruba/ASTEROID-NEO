@@ -101,6 +101,29 @@ def test_forecast_origin_index_uses_last_pre_cutoff_sample() -> None:
         neo._forecast_origin_index(jd, 9.9)
 
 
+def test_tier_c_astrometry_selector_balances_dense_cluster() -> None:
+    import numpy as np
+
+    count = 80
+    obs = {
+        "jd": np.asarray([2459000.0 + i * 0.1 for i in range(count)], dtype=float),
+        "sigma_arcsec": np.ones(count, dtype=float),
+        "station": np.asarray([f"S{i % 12:02d}" for i in range(count)], dtype=object),
+        "astcat": np.asarray(["Gaia2" if i % 3 else "USNOB1" for i in range(count)], dtype=object),
+        "obsid": np.asarray([f"obs-{i}" for i in range(count)], dtype=object),
+        "observer": np.zeros((count, 3), dtype=float),
+    }
+    thinned, indices, diagnostics = neo._thin_pre_cutoff_astrometry(obs, 24)
+
+    assert len(indices) == 24
+    assert indices[0] == 0
+    assert indices[-1] == count - 1
+    assert len(set(thinned["station"])) >= 8
+    assert "Gaia2" in set(thinned["astcat"])
+    assert diagnostics["astrometry_selection_method"] == "quality_balanced_temporal_station_catalog_cap"
+    assert diagnostics["astrometry_selection_selected_station_count"] >= 8
+
+
 def test_tier_c_astrometry_fit_uses_nbody_od_model(tmp_path: Path) -> None:
     cutoff_jd = 2460000.5
     state = [1.0, 0.2, 0.1, 8.0e-4, -3.0e-4, 1.0e-4]
@@ -148,12 +171,14 @@ def test_tier_c_astrometry_fit_uses_nbody_od_model(tmp_path: Path) -> None:
         False,
     )
     assert fitted[:3].tolist() == pytest.approx(state[:3], abs=5e-3)
-    assert diagnostics["astrometry_fit_model"] == "staged_robust_nbody_topocentric_angular_od_with_light_time_aberration_and_holdout_covariance_calibration"
+    assert diagnostics["astrometry_fit_model"] == "staged_robust_nbody_topocentric_angular_od_with_light_time_aberration_exact_forecast_polish_and_holdout_covariance_calibration"
     assert diagnostics["astrometry_fit_initial_guess_source"] == "observation_only_range_grid_multistart"
     assert diagnostics["astrometry_uses_horizons_seed"] is False
     assert diagnostics["astrometry_fit_force_model"] == "same_nbody_force_model_as_forecast"
-    assert diagnostics["astrometry_fit_solver"] == "staged_scipy_least_squares_differential_correction"
-    assert diagnostics["astrometry_fit_stage_count"] >= 3
+    assert diagnostics["astrometry_fit_solver"] == "staged_scipy_least_squares_differential_correction_with_exact_forecast_model_polish"
+    assert diagnostics["astrometry_fit_exact_polish_status"] == "accepted"
+    assert diagnostics["astrometry_fit_integrator_consistency_status"] == "accepted"
+    assert diagnostics["astrometry_fit_stage_count"] >= 4
     assert diagnostics["astrometry_light_time_model"] == "iterative_first_order_retarded_position"
     assert diagnostics["astrometry_aberration_model"] == "first_order_observer_velocity_transverse_aberration"
     assert diagnostics["astrometry_fit_rms_arcsec"] < 2.0e-2
@@ -483,15 +508,21 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "astrometry_observation_count": 8,
             "astrometry_fit_retained_count": 8,
             "astrometry_fit_holdout_count": 2,
-            "astrometry_station_count": 2,
-            "astrometry_arc_days": 2.0,
-            "astrometry_fit_rms_arcsec": 0.5,
-            "astrometry_fit_holdout_rms_arcsec": 0.5,
+                "astrometry_station_count": 2,
+                "astrometry_selection_gate_status": "accepted",
+                "astrometry_selection_selected_station_count": 2,
+                "astrometry_selection_selected_catalog_count": 1,
+                "astrometry_arc_days": 2.0,
+                "astrometry_fit_rms_arcsec": 0.5,
+                "astrometry_fit_holdout_rms_arcsec": 0.5,
             "astrometry_preforecast_gate_status": "accepted",
             "tier_c_forecast_trust_status": "accepted",
-            "tier_c_forecast_rmse_gate_status": "accepted",
-            "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
-            "astrometry_uses_horizons_seed": False,
+                "tier_c_forecast_rmse_gate_status": "accepted",
+                "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
+                "astrometry_fit_force_model": "same_nbody_force_model_as_forecast",
+                "astrometry_fit_exact_polish_status": "accepted",
+                "astrometry_fit_integrator_consistency_status": "accepted",
+                "astrometry_uses_horizons_seed": False,
             "astrometry_observer_geometry_models": ["fixture_topocentric"],
             "astrometry_covariance_calibration_status": "heldout_residual_inflated",
             "astrometry_branch_ambiguity_status": "accepted",

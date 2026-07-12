@@ -7,6 +7,7 @@ import argparse
 import csv
 import json
 import math
+import urllib.error
 import sys
 import urllib.request
 from pathlib import Path
@@ -24,7 +25,7 @@ MPC_OBSCODES_API = "https://data.minorplanetcenter.net/api/obscodes"
 EARTH_RADIUS_AU = 6378.137 / neo.AU_KM
 
 
-def _get_json(url: str, payload: dict[str, Any]) -> Any:
+def _json_request(url: str, payload: dict[str, Any], method: str) -> Any:
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -34,10 +35,21 @@ def _get_json(url: str, payload: dict[str, Any]) -> Any:
             "Content-Type": "application/json",
             "User-Agent": "asteroid-neo-tier-c/1.0 (+https://minorplanetcenter.net)",
         },
-        method="POST",
+        method=method,
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _get_json(url: str, payload: dict[str, Any]) -> Any:
+    # MPC documents these endpoints as GET with a JSON request body. Keep a
+    # POST fallback for older mirrors and local replay proxies.
+    try:
+        return _json_request(url, payload, "GET")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 405:
+            raise
+    return _json_request(url, payload, "POST")
 
 
 def _time_to_jd(text: str) -> float:

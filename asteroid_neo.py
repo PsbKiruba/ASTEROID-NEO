@@ -4343,27 +4343,104 @@ def _astrometry_only_state_candidates(
     return candidates, diagnostics
 
 
-def _thin_pre_cutoff_astrometry(obs: dict[str, Any], max_observations: int) -> tuple[dict[str, Any], list[int]]:
+def _catalog_quality_rank(astcat: str) -> int:
+    catalog = str(astcat or "").strip().lower()
+    if "gaia" in catalog or catalog.startswith(("gdr", "dr2", "dr3")):
+        return 0
+    if any(token in catalog for token in ("ps1", "panstarrs", "pan-starrs", "atlas")):
+        return 1
+    if any(token in catalog for token in ("ucac", "2mass", "sdss")):
+        return 2
+    if any(token in catalog for token in ("usno", "gsc", "nomad")):
+        return 4
+    return 3
+
+
+def _thin_pre_cutoff_astrometry(obs: dict[str, Any], max_observations: int) -> tuple[dict[str, Any], list[int], dict[str, Any]]:
     import numpy as np
 
     jd = np.asarray(obs["jd"], dtype=float)
     if int(max_observations) <= 0 or len(jd) <= int(max_observations):
-        return obs, list(range(len(jd)))
+        return obs, list(range(len(jd))), {
+            "astrometry_selection_method": "all_rows_no_cap",
+            "astrometry_selection_source_count": int(len(jd)),
+            "astrometry_selection_selected_count": int(len(jd)),
+        }
     count = int(max_observations)
-    indices = sorted({int(round(i * (len(jd) - 1) / max(count - 1, 1))) for i in range(count)})
-    if len(indices) < count:
-        for idx in range(len(jd)):
-            if idx not in indices:
-                indices.append(idx)
-            if len(indices) >= count:
-                break
-        indices = sorted(indices)
+    sigma = np.asarray(obs.get("sigma_arcsec", np.ones(len(jd), dtype=float)), dtype=float)
+    station = np.asarray(obs.get("station", np.asarray([""] * len(jd), dtype=object)), dtype=object)
+    astcat = np.asarray(obs.get("astcat", np.asarray([""] * len(jd), dtype=object)), dtype=object)
+    obsid = np.asarray(obs.get("obsid", np.asarray([""] * len(jd), dtype=object)), dtype=object)
+
+    def row_score(index: int) -> tuple[float, int, float, int]:
+        catalog_rank = _catalog_quality_rank(str(astcat[index]))
+        station_penalty = 0.025 * sum(1 for value in station if str(value) == str(station[index]))
+        duplicate_penalty = 0.0
+        if str(obsid[index]):
+            duplicate_penalty = 0.002 * sum(1 for value in obsid if str(value) == str(obsid[index]))
+        return (
+            float(max(sigma[index], 0.05)) + 0.12 * catalog_rank + station_penalty + duplicate_penalty,
+            catalog_rank,
+            float(jd[index]),
+            int(index),
+        )
+
+    selected: set[int] = {0, len(jd) - 1}
+    nights = np.floor(jd - 0.5).astype(int)
+    for night in sorted(set(int(value) for value in nights)):
+        if len(selected) >= count:
+            break
+        night_indices = np.flatnonzero(nights == night)
+        if len(night_indices) == 0:
+            continue
+        best = min((int(idx) for idx in night_indices), key=row_score)
+        selected.add(best)
+
+    quantile_slots = max(count * 3, count + 8)
+    for slot in range(quantile_slots):
+        if len(selected) >= count:
+            break
+        target = float(jd[0] + (jd[-1] - jd[0]) * slot / max(quantile_slots - 1, 1))
+        local_width = max(0.25, float(jd[-1] - jd[0]) / max(count, 1))
+        candidate_idx = np.flatnonzero(np.abs(jd - target) <= local_width)
+        if len(candidate_idx) == 0:
+            candidate_idx = np.asarray([int(np.argmin(np.abs(jd - target)))], dtype=int)
+        best = min((int(idx) for idx in candidate_idx if int(idx) not in selected), key=row_score, default=None)
+        if best is not None:
+            selected.add(best)
+
+    if len(selected) < count:
+        remaining = [idx for idx in range(len(jd)) if idx not in selected]
+        remaining.sort(key=row_score)
+        selected.update(remaining[: count - len(selected)])
+
+    if len(selected) > count:
+        fixed = {0, len(jd) - 1}
+        removable = [idx for idx in selected if idx not in fixed]
+        removable.sort(key=row_score)
+        selected = set(list(fixed) + removable[: max(0, count - len(fixed))])
+
+    indices = sorted(selected)
     index_arr = np.asarray(indices, dtype=int)
     thinned = dict(obs)
     for key, value in obs.items():
         if isinstance(value, np.ndarray) and len(value) == len(jd):
             thinned[key] = value[index_arr]
-    return thinned, indices
+    selected_station = np.asarray(station, dtype=object)[index_arr]
+    selected_astcat = np.asarray(astcat, dtype=object)[index_arr]
+    selection_diag = {
+        "astrometry_selection_method": "quality_balanced_temporal_station_catalog_cap",
+        "astrometry_selection_source_count": int(len(jd)),
+        "astrometry_selection_selected_count": int(len(indices)),
+        "astrometry_selection_requested_count": int(count),
+        "astrometry_selection_source_station_count": int(len({str(value) for value in station if str(value)})),
+        "astrometry_selection_selected_station_count": int(len({str(value) for value in selected_station if str(value)})),
+        "astrometry_selection_source_catalog_count": int(len({str(value) for value in astcat if str(value)})),
+        "astrometry_selection_selected_catalog_count": int(len({str(value) for value in selected_astcat if str(value)})),
+        "astrometry_selection_first_jd_tdb": float(jd[index_arr[0]]),
+        "astrometry_selection_last_jd_tdb": float(jd[index_arr[-1]]),
+    }
+    return thinned, indices, selection_diag
 
 
 def _filter_astrometry_rows(obs: dict[str, Any], mask: Any) -> dict[str, Any]:
@@ -4420,7 +4497,7 @@ def _fit_pre_cutoff_astrometric_state(
                 "or relax --astrometry-max-arc-days for a slower long-arc diagnostic run."
             )
         obs = _filter_astrometry_rows(obs, recent_mask)
-    obs, selected_indices = _thin_pre_cutoff_astrometry(obs, int(max_fit_observations))
+    obs, selected_indices, selection_diagnostics = _thin_pre_cutoff_astrometry(obs, int(max_fit_observations))
     if len(obs["jd"]) < int(min_observations):
         raise SourceError(
             f"Tier C astrometry thinning left fewer than {int(min_observations)} rows; "
@@ -4908,10 +4985,12 @@ def _fit_pre_cutoff_astrometric_state(
         coarse_pass_nfev = max(12, min(int(fit_max_nfev), max(24, int(round(float(fit_max_nfev) * 0.55)))))
         final_pass_nfev = max(16, min(int(fit_max_nfev), max(36, int(round(float(fit_max_nfev) * 0.70)))))
     second_pass_nfev = max(12, int(round(final_pass_nfev * 0.5)))
+    exact_pass_nfev = max(8, min(int(fit_max_nfev), 18 if fit_integrator_method == "RK4" else 14))
     stage_specs = [
         ("short_arc", short_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, short_pass_nfev),
         ("multi_night", multi_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, multi_pass_nfev),
         ("full_pre_cutoff", fit_mask, polish_fit_step_days, polish_fit_rtol, polish_fit_atol, coarse_pass_nfev),
+        ("exact_forecast_model_polish", fit_mask, float(max_step_days), float(integrator_rtol), float(integrator_atol), exact_pass_nfev),
     ]
     stage_plan = [
         {
@@ -5071,6 +5150,31 @@ def _fit_pre_cutoff_astrometric_state(
             f_scale=1.0,
             max_nfev=second_pass_nfev,
         )
+    exact_polish_status = "not-run"
+    exact_polish_nfev = 0
+    try:
+        exact_result = least_squares(
+            residuals_for(
+                fit_mask,
+                max_step_override=float(max_step_days),
+                rtol_override=float(integrator_rtol),
+                atol_override=float(integrator_atol),
+            ),
+            bounded_seed(result.x),
+            x_scale=x_scale,
+            bounds=(state_lower, state_upper),
+            loss="soft_l1",
+            f_scale=1.0,
+            max_nfev=exact_pass_nfev,
+        )
+        if np.all(np.isfinite(exact_result.x)):
+            result = exact_result
+            exact_polish_status = "accepted"
+            exact_polish_nfev = int(exact_result.nfev)
+        else:
+            exact_polish_status = "rejected-non-finite-state"
+    except Exception as exc:
+        exact_polish_status = f"failed: {exc}"
     fit_state = np.asarray(result.x, dtype=float)
     angular_arcsec = angular_residual_arcsec(fit_state)
     retained_arcsec = angular_arcsec[fit_mask]
@@ -5191,6 +5295,22 @@ def _fit_pre_cutoff_astrometric_state(
     )
     branch_ambiguity_status = "accepted" if branch_ambiguity_passed else "rejected"
     preforecast_gate_failures: list[str] = []
+    selection_station_count = int(selection_diagnostics.get("astrometry_selection_selected_station_count", 0))
+    selection_catalog_count = int(selection_diagnostics.get("astrometry_selection_selected_catalog_count", 0))
+    selection_diversity_failures: list[str] = []
+    if selection_station_count < 2:
+        selection_diversity_failures.append("fewer than two selected stations")
+    if selection_catalog_count < 1:
+        selection_diversity_failures.append("no selected astrometric catalog metadata")
+    if (
+        int(max_fit_observations) > 0
+        and source_observation_count >= int(max_fit_observations) * 2
+        and selection_station_count < min(8, int(len({str(value) for value in obs["station"] if str(value)})))
+    ):
+        selection_diversity_failures.append("selected station diversity too low for dense source bundle")
+    selection_gate_passed = not selection_diversity_failures
+    if not selection_gate_passed:
+        preforecast_gate_failures.append("astrometry selection diversity")
     if not od_fit_gate_passed:
         preforecast_gate_failures.append("fit RMS")
     if not od_holdout_gate_passed:
@@ -5339,6 +5459,8 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_source_observation_count": source_observation_count,
         "astrometry_fit_observation_cap": int(max_fit_observations),
         "astrometry_fit_selected_source_indices": selected_indices,
+        "astrometry_selection_gate_status": "accepted" if selection_gate_passed else "rejected",
+        "astrometry_selection_gate_failures": selection_diversity_failures,
         "astrometry_observation_count": int(len(obs_jd)),
         "astrometry_fit_training_candidate_count": int(np.count_nonzero(train_mask)),
         "astrometry_fit_training_count": int(np.count_nonzero(fit_mask)),
@@ -5358,11 +5480,18 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_forecast_cutoff_jd_tdb": float(cutoff_jd),
         "astrometry_fit_epoch_to_cutoff_days": float(cutoff_jd - fit_epoch_jd),
         "astrometry_fit_to_cutoff_propagation_status": fit_to_cutoff_status,
-        "astrometry_fit_model": "staged_robust_nbody_topocentric_angular_od_with_light_time_aberration_and_holdout_covariance_calibration",
+        "astrometry_fit_model": "staged_robust_nbody_topocentric_angular_od_with_light_time_aberration_exact_forecast_polish_and_holdout_covariance_calibration",
         "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
         "astrometry_uses_horizons_seed": False,
         "astrometry_fit_force_model": "same_nbody_force_model_as_forecast",
-        "astrometry_fit_solver": "staged_scipy_least_squares_differential_correction",
+        "astrometry_fit_solver": "staged_scipy_least_squares_differential_correction_with_exact_forecast_model_polish",
+        "astrometry_fit_acceleration_strategy": "coarse_short_arc_to_exact_forecast_model_polish",
+        "astrometry_fit_exact_polish_status": exact_polish_status,
+        "astrometry_fit_exact_polish_nfev": int(exact_polish_nfev),
+        "astrometry_fit_exact_polish_max_step_days": float(max_step_days),
+        "astrometry_fit_exact_polish_rtol": float(integrator_rtol),
+        "astrometry_fit_exact_polish_atol": float(integrator_atol),
+        "astrometry_fit_integrator_consistency_status": "accepted" if exact_polish_status == "accepted" else "rejected",
         "astrometry_fit_stage_plan": stage_plan,
         "astrometry_fit_stage_count": int(len(stage_plan)),
         "astrometry_fit_rejection_history": rejection_history,
@@ -5442,6 +5571,7 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_state_covariance_epoch_jd_tdb": float(cutoff_jd),
         "astrometry_state_covariance_units": "au,au,au,au_per_day,au_per_day,au_per_day",
     }
+    diagnostics.update(selection_diagnostics)
     diagnostics.update(seed_diagnostics)
     acceptable_nonconverged = (
         int(result.status) == 0
@@ -6679,6 +6809,7 @@ def run_dynamical_propagation(
     astrometry_start_date: str | None = None,
     include_relativity: bool = True,
     include_standard_nongrav: bool = True,
+    generate_plots: bool = True,
 ) -> DynamicalPropagationReport:
     import numpy as np
 
@@ -7166,22 +7297,26 @@ def run_dynamical_propagation(
         dyn_diag,
     )
     table_paths.extend(uncertainty_table_paths)
-    figure_paths = _write_dynamics_plots(
-        output_dir,
-        neo,
-        hypothesis,
-        meta,
-        integrated_dist_au,
-        residual_km,
-        integrated_state,
-        anchor_rows,
-        dyn_diag,
-        perturbers=perturbers,
-        frame=frame,
-        weights=weights,
-        cascade_accel_au_d2=cascade_accel_au_d2,
-        phase_warp_gain=phase_warp_gain,
-    )
+    dyn_diag["dynamics_plots_generated"] = bool(generate_plots)
+    if generate_plots:
+        figure_paths = _write_dynamics_plots(
+            output_dir,
+            neo,
+            hypothesis,
+            meta,
+            integrated_dist_au,
+            residual_km,
+            integrated_state,
+            anchor_rows,
+            dyn_diag,
+            perturbers=perturbers,
+            frame=frame,
+            weights=weights,
+            cascade_accel_au_d2=cascade_accel_au_d2,
+            phase_warp_gain=phase_warp_gain,
+        )
+    else:
+        figure_paths = []
     figure_paths.extend(uncertainty_figures)
     publication_assets = [path for path in figure_paths if path.endswith("_captions.md") or path.endswith("captions.md")]
     publication_assets.extend(uncertainty_publication_assets)
@@ -9530,7 +9665,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--forecast-tier", default="auto", choices=["auto", "A", "B", "C"], help="Forecast protocol tier: A=reconstruction, B=pre-cutoff Horizons forecast, C=pre-cutoff astrometry fit forecast.")
     parser.add_argument("--astrometry-csv", type=Path, default=None, help="Tier C CSV with pre-cutoff jd_tdb/date_tdb, ra_deg, dec_deg, and observer XYZ columns in the selected dynamics frame.")
     parser.add_argument("--astrometry-min-observations", type=int, default=6, help="Minimum pre-cutoff angular observations required for Tier C fitting.")
-    parser.add_argument("--astrometry-max-fit-observations", type=int, default=0, help="Optional cap on evenly spaced pre-cutoff astrometry rows used by the Tier C OD fit; 0 uses all rows.")
+    parser.add_argument("--astrometry-max-fit-observations", type=int, default=0, help="Optional cap on quality-balanced pre-cutoff astrometry rows used by the Tier C OD fit; 0 uses all rows.")
     parser.add_argument("--astrometry-seed-candidates", type=int, default=16, help="Maximum observation-only range-grid seed candidates used for Tier C multistart OD.")
     parser.add_argument("--astrometry-fit-max-nfev", type=int, default=300, help="Maximum function evaluations per Tier C least-squares seed.")
     parser.add_argument("--astrometry-holdout-observations", type=int, default=0, help="Optional fixed count of pre-cutoff astrometry rows held out for Tier C covariance calibration; 0 uses the default cadence-based holdout.")
@@ -9538,6 +9673,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--astrometry-start-date", default=None, help="Optional earliest astrometry date admitted to the Tier C pre-cutoff fit.")
     parser.add_argument("--no-solar-relativity", action="store_true", help="Disable solar 1PN relativistic acceleration in the dynamics branch.")
     parser.add_argument("--no-standard-nongrav", action="store_true", help="Disable standard SBDB A1/A2 radial-transverse non-gravitational acceleration.")
+    parser.add_argument("--no-dynamics-plots", action="store_true", help="Skip dynamics figure generation for faster OD/benchmark tuning runs while still writing report JSON and CSV tables.")
     parser.add_argument("--phase-warp-gain", type=float, default=1.0, help="Multiplier for Neo/gravity phasing: RK4 applies a bounded position warp; DOP853 applies continuous acceleration modulation.")
     parser.add_argument("--cascade-accel-au-d2", type=float, default=None, help="Optional cascade acceleration magnitude in au/day^2; defaults to SBDB A1/A2 norm.")
     parser.add_argument("--synthetic-od-truth-test", action="store_true", help="Run the deterministic Tier C synthetic OD recovery harness and exit without network calls.")
@@ -9606,6 +9742,7 @@ def main(argv: list[str] | None = None) -> int:
                 astrometry_start_date=args.astrometry_start_date,
                 include_relativity=not args.no_solar_relativity,
                 include_standard_nongrav=not args.no_standard_nongrav,
+                generate_plots=not args.no_dynamics_plots,
             )
             report = replace(report, dynamics=dynamics)
     except SourceError as exc:
