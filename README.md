@@ -48,6 +48,12 @@ Run the fixture regression suite:
 python -m pytest
 ```
 
+Core dependencies are pinned in `requirements.txt` for reproducible local
+runs. The scientific path uses `numpy`, `scipy`, `astropy`, `matplotlib`, and
+`spiceypy`; the immersive viewer uses `PySide6`; `tensorflow` remains installed
+only so legacy ML experiments can be audited and is not part of the current
+forecast trust path.
+
 Run the default Apophis diagnostic without the numerical propagator:
 
 ```bash
@@ -185,24 +191,32 @@ then propagates that fitted state to the declared forecast cutoff. This avoids
 solving a poorly conditioned multi-year backward OD problem at every residual
 evaluation. Initial states are still observation-only: the seed pool combines a
 range-grid initializer with N-body endpoint shooting across the pre-cutoff
-angular arc. The benchmark profile now keeps range-diverse seed candidates,
-stages differential correction through short-arc, multi-night, and
-full-pre-cutoff masks, performs robust outlier rejection with rejected
-observations reported, writes `table_tier_c_astrometry_residuals.csv`, and runs
-the OD fit with the requested integrator instead of downgrading DOP853 to an RK4
-shortcut. Tier B and Tier C benchmark trust paths use a standard-force baseline
-with the hypothesis cascade/phasing disabled; the hypothesis layer remains a
-diagnostic, not part of the forecast trust claim. The default Tier C profile
-also propagates the best competing pre-cutoff OD branches to the forecast cutoff;
-if multiple low-residual branches diverge by more than the configured position or
-velocity spread limits, the preforecast gate is rejected as range-branch
-ambiguous before any future Horizons/CAD validation is considered. It also
-enforces a recent-arc guard (`--astrometry-max-arc-days 180`) so a sparse
-multi-year astrometry bundle fails fast before the expensive OD solve; use a
-denser pre-cutoff bundle or deliberately relax that guard for a slower long-arc
-diagnostic. Benchmark execution also has a per-profile runtime guard; a timeout
-writes a failure `report.json` so threshold evaluation fails explicitly instead
-of hanging.
+angular arc. Dense bundles are thinned with a quality-balanced selector that
+keeps endpoint coverage while preserving station and catalog diversity; the
+selection gate is reported separately from OD quality.
+
+The benchmark profile keeps range-diverse seed candidates, stages differential
+correction through short-arc, multi-night, and full-pre-cutoff masks, performs
+robust outlier rejection with rejected observations reported, writes
+`table_tier_c_astrometry_residuals.csv`, and finishes with an exact
+forecast-model polish using the same integrator method, max step, relative
+tolerance, and absolute tolerance used by the forecast. Benchmark gates require
+`astrometry_fit_exact_polish_status=accepted`,
+`astrometry_fit_integrator_consistency_status=accepted`, and
+`astrometry_fit_force_model=same_nbody_force_model_as_forecast`.
+
+Tier B and Tier C benchmark trust paths use a standard-force baseline with the
+hypothesis cascade/phasing disabled; the hypothesis layer remains a diagnostic,
+not part of the forecast trust claim. The default Tier C profile also propagates
+the best competing pre-cutoff OD branches to the forecast cutoff; if multiple
+low-residual branches diverge by more than the configured position or velocity
+spread limits, the preforecast gate is rejected as range-branch ambiguous before
+any future Horizons/CAD validation is considered. It also enforces a recent-arc
+guard (`--astrometry-max-arc-days 180`) so a sparse multi-year astrometry bundle
+fails fast before the expensive OD solve; use a denser pre-cutoff bundle or
+deliberately relax that guard for a slower long-arc diagnostic. Benchmark
+execution also has a per-profile runtime guard; a timeout writes a failure
+`report.json` so threshold evaluation fails explicitly instead of hanging.
 
 Real Tier C input CSVs can be prepared from public MPC astrometry and MPC
 observatory-code geometry:
@@ -224,6 +238,13 @@ SPK/PCK/LSK/FK kernels and fails closed if the kernels are unavailable.
 For Tier C runs, choose `--date-min` early enough to cover the pre-cutoff
 astrometry arc so the same planetary perturber vectors are available during the
 orbit-determination fit and the forward forecast.
+
+For fast OD tuning runs that should still write schema-validated JSON and CSV
+artifacts without spending time on figures, use:
+
+```bash
+python astro.py --dynamics --forecast-tier C --no-dynamics-plots ...
+```
 
 ## Online Data Sources
 
@@ -723,9 +744,41 @@ A full Apophis run on 2026-04-29 with barycentric N-body propagation, DOP853, 1-
 
 These values are run-dependent because Horizons and SBDB are queried live. They should be reported as reproducibility notes, not as immutable constants.
 
+### Latest Tier C Gate Status
+
+A fast Apophis Tier C smoke run on 2026-07-12 used a public MPC/SPICE-backed
+astrometry bundle with 506 source observations. The quality-balanced selector
+kept 36 observations spanning 28 stations and 7 astrometric catalogs, and the
+exact forecast-model polish was accepted. The run still failed the independent
+forecast gates and must not be reported as forecast evidence:
+
+| Gate or metric | Latest value |
+|---|---:|
+| Selection gate | `accepted` |
+| Exact forecast-model polish | `accepted` |
+| Integrator consistency gate | `accepted` |
+| Astrometry fit RMS | `5.69 arcsec` |
+| Astrometry holdout RMS | `1.68 arcsec` |
+| Astrometry preforecast gate | `rejected` |
+| Tier C forecast trust | `rejected-forecast-gates` |
+| Horizons validation RMSE | `71,488,168 km` |
+| CAD-anchor RMSE | `68,507,968 km` |
+| Nearest CAD error | `2,009,010 km` |
+
+This is a useful failure: the current code now distinguishes a diverse,
+SPICE-backed input selection and accepted exact-polish solve from a scientifically
+unacceptable OD/forecast result. The remaining problem is predictor fidelity, not
+metadata plumbing. The smoke run skipped covariance samples and plots, so it is
+only a fast gate diagnostic, not a full benchmark claim.
+
 ## Scientific Limitations
 
-This code is not an orbit-determination system. It starts from a Horizons state vector and therefore depends on an authoritative upstream solution.
+This code is not an operational orbit-determination system. Tier B starts from a
+pre-cutoff Horizons state and therefore depends on an authoritative upstream
+solution. Tier C removes the Horizons asteroid-state seed and fits from
+pre-cutoff astrometry only, but its current Apophis OD/forecast gates still fail
+and it should be treated as an experimental independent-style protocol, not a
+validated prediction product.
 
 The NEO Hypothesis terms are experimental diagnostics from the supplied hypothesis document. They are not accepted replacements for standard perturbation modeling, astrometric weighting, or covariance estimation.
 
