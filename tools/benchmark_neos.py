@@ -651,6 +651,19 @@ def _report_row(bundle: Path) -> dict[str, Any]:
         "astrometry_arc_days": _float_or_nan(diagnostics.get("astrometry_arc_days")),
         "astrometry_fit_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_rms_arcsec")),
         "astrometry_fit_holdout_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_holdout_rms_arcsec")),
+        "astrometry_fit_raw_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_raw_rms_arcsec")),
+        "astrometry_fit_raw_holdout_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_raw_holdout_rms_arcsec")),
+        "astrometry_fit_debiased_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_debiased_rms_arcsec")),
+        "astrometry_fit_debiased_holdout_rms_arcsec": _float_or_nan(diagnostics.get("astrometry_fit_debiased_holdout_rms_arcsec")),
+        "astrometry_debias_status": str(diagnostics.get("astrometry_debias_status", "")),
+        "astrometry_debias_parameter_count": _int_or_zero(diagnostics.get("astrometry_debias_parameter_count", 0)),
+        "astrometry_debias_max_abs_arcsec": _float_or_nan(diagnostics.get("astrometry_debias_max_abs_arcsec")),
+        "astrometry_force_parameter_fit_status": str(diagnostics.get("astrometry_force_parameter_fit_status", "")),
+        "astrometry_force_parameter_gate_status": str(diagnostics.get("astrometry_force_parameter_gate_status", "")),
+        "astrometry_force_parameters_applied_to_forecast": str(diagnostics.get("astrometry_force_parameters_applied_to_forecast", "")),
+        "tier_c_plus_radar_status": str(diagnostics.get("tier_c_plus_radar_status", "")),
+        "astrometry_state_covariance_transition_status": str(diagnostics.get("astrometry_state_covariance_transition_status", "")),
+        "astrometry_ephemeris_consistency_status": str(diagnostics.get("astrometry_ephemeris_consistency_status", "")),
         "astrometry_selection_gate_status": str(diagnostics.get("astrometry_selection_gate_status", "")),
         "astrometry_selection_selected_station_count": _int_or_zero(diagnostics.get("astrometry_selection_selected_station_count", 0)),
         "astrometry_selection_selected_catalog_count": _int_or_zero(diagnostics.get("astrometry_selection_selected_catalog_count", 0)),
@@ -928,6 +941,38 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                         scope,
                         target,
                         mode,
+                        "tier_c_astrometry_debias_status",
+                        row.get("astrometry_debias_status", ""),
+                        "accepted or not-needed-no-supported-groups",
+                        str(row.get("astrometry_debias_status", ""))
+                        in {"accepted", "not-needed-no-supported-groups"},
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_force_parameter_gate_status",
+                        row.get("astrometry_force_parameter_gate_status", ""),
+                        "accepted or not_applicable-fixed_model",
+                        str(row.get("astrometry_force_parameter_gate_status", ""))
+                        in {"accepted", "not_applicable-fixed_model"},
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_force_parameter_application",
+                        row.get("astrometry_force_parameters_applied_to_forecast", ""),
+                        "true when force gate is accepted",
+                        (
+                            str(row.get("astrometry_force_parameter_gate_status", "")) != "accepted"
+                            or str(row.get("astrometry_force_parameters_applied_to_forecast", "")).lower() == "true"
+                        ),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
                         "tier_c_preforecast_gate_status",
                         row.get("astrometry_preforecast_gate_status", ""),
                         thresholds.tier_c_required_preforecast_gate_status,
@@ -1055,6 +1100,17 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
                         row.get("astrometry_covariance_calibration_status", ""),
                         thresholds.tier_c_required_covariance_calibration_status,
                         bool(row.get("astrometry_covariance_calibration_status", "") == thresholds.tier_c_required_covariance_calibration_status),
+                    ),
+                    _check(
+                        scope,
+                        target,
+                        mode,
+                        "tier_c_covariance_transition_status",
+                        row.get("astrometry_state_covariance_transition_status", ""),
+                        "stm_variational_state_transition_to_cutoff",
+                        str(row.get("astrometry_state_covariance_transition_status", "")).startswith(
+                            "stm_variational_state_transition_to_cutoff"
+                        ),
                     ),
                     _check(
                         scope,
@@ -1245,11 +1301,18 @@ def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: Bench
         branch_velocity = float(row.get("astrometry_branch_cutoff_velocity_spread_m_s", float("nan")))
         branch_position_ok = _finite(branch_position) and branch_position <= thresholds.tier_c_branch_position_spread_km_max
         branch_velocity_ok = _finite(branch_velocity) and branch_velocity <= thresholds.tier_c_branch_velocity_spread_m_s_max
+        force_status = str(row.get("astrometry_force_parameter_gate_status", ""))
+        force_ok = force_status in {"accepted", "not_applicable-fixed_model"}
+        covariance_transition_ok = str(row.get("astrometry_state_covariance_transition_status", "")).startswith(
+            "stm_variational_state_transition_to_cutoff"
+        )
         trust_ok = bool(
             preforecast_ok
             and branch_status_ok
             and branch_position_ok
             and branch_velocity_ok
+            and force_ok
+            and covariance_transition_ok
             and forecast_rmse_ok
             and cad_anchor_ok
             and nearest_cad_ok
@@ -1278,6 +1341,10 @@ def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: Bench
             gate_failures.append("astrometry preforecast")
         if not branch_status_ok or not branch_position_ok or not branch_velocity_ok:
             gate_failures.append("range-branch ambiguity")
+        if not force_ok:
+            gate_failures.append("force-model drift")
+        if not covariance_transition_ok:
+            gate_failures.append("STM covariance transition")
         if not forecast_rmse_ok:
             gate_failures.append("global forecast RMSE")
         if not cad_anchor_ok:

@@ -170,9 +170,10 @@ differencing the observer-position sequence. The
 evaluation requires the configured full Apophis benchmark suite. Default Tier C gates
 also require at least 30 total and retained astrometric observations, at least
 two stations, at least a 7-day arc, observation-only OD seeding, held-out
-covariance calibration, SPICE-generated observer geometry, an accepted
-pre-forecast astrometry holdout gate, an accepted pre-cutoff branch-stability
-gate, accepted post-forecast RMSE trust gates,
+covariance calibration, STM covariance propagation, SPICE-generated observer
+geometry, an accepted pre-forecast astrometry holdout gate, an accepted
+pre-cutoff branch-stability gate, accepted debiasing/force-parameter gates,
+accepted post-forecast RMSE trust gates,
 target-aware CAD-anchor availability, mandatory non-NaN sensitivity-drift
 metrics, and the existing forecast/CAD hard-error thresholds. Apophis is the
 only CAD-anchor-required benchmark target in the default suite.
@@ -200,10 +201,25 @@ correction through short-arc, multi-night, and full-pre-cutoff masks, performs
 robust outlier rejection with rejected observations reported, writes
 `table_tier_c_astrometry_residuals.csv`, and finishes with an exact
 forecast-model polish using the same integrator method, max step, relative
-tolerance, and absolute tolerance used by the forecast. Benchmark gates require
+tolerance, and absolute tolerance used by the forecast. DOP853 Tier C runs use a
+variational-equation STM path for the exact-polish Jacobian and propagate the OD
+state covariance to the forecast cutoff through the same STM rather than by
+six-state finite differences. Benchmark gates require
 `astrometry_fit_exact_polish_status=accepted`,
 `astrometry_fit_integrator_consistency_status=accepted`, and
 `astrometry_fit_force_model=same_nbody_force_model_as_forecast`.
+
+The astrometry weighting path reads reported ADES/MPC uncertainties when present
+and applies catalog/date/station-quality floors. A training-only debias model can
+estimate small catalog, station, and station/catalog tangent-plane offsets; the
+raw and debiased residuals are both written so bias correction is visible rather
+than hidden. Optical-only A1/A2/A3 force-parameter trials are attempted only for
+arcs with enough leverage, are bounded by physical plausibility and uncertainty
+checks, and are applied to the forecast only when the gate passes. Rejected force
+trials remain in the diagnostics as force-model drift, not as forecast evidence.
+Radar-assisted Tier C+ is deliberately kept separate: current reports mark
+`tier_c_plus_radar_status=not_configured_no_radar_range_doppler_input` unless a
+future radar/range-Doppler ingestion and weighting path is added.
 
 Tier B and Tier C benchmark trust paths use a standard-force baseline with the
 hypothesis cascade/phasing disabled; the hypothesis layer remains a diagnostic,
@@ -416,17 +432,17 @@ The optional solar 1PN correction is applied relative to the Sun:
 
 The code converts this into au/day units internally.
 
-### Standard Non-gravitational A1/A2
+### Standard Non-gravitational A1/A2/A3
 
-When SBDB model parameters are available, radial and transverse non-gravitational terms are applied as:
+When SBDB model parameters are available, radial, transverse, and normal non-gravitational terms are applied as:
 
 ```math
 \mathbf{a}_\mathrm{NG}
 =
-A_1\,\hat{\mathbf{r}} + A_2\,\hat{\mathbf{t}}
+A_1\,\hat{\mathbf{r}} + A_2\,\hat{\mathbf{t}} + A_3\,\hat{\mathbf{n}}
 ```
 
-where $\hat{\mathbf{r}}$ is the radial unit vector and $\hat{\mathbf{t}}$ is the along-track unit vector.
+where $\hat{\mathbf{r}}$ is the radial unit vector, $\hat{\mathbf{t}}$ is the along-track unit vector, and $\hat{\mathbf{n}}$ is the orbit-normal unit vector.
 
 ### Cascade Force Direction
 
@@ -466,7 +482,7 @@ The cascade acceleration is:
 a_c\,\hat{\mathbf{d}}
 ```
 
-By default, $a_c$ is source-backed by the SBDB A1/A2 acceleration norm. A user can override it with `--cascade-accel-au-d2`, but the recommended mode is to let the code derive it from online SBDB parameters.
+By default, $a_c$ is source-backed by the SBDB A1/A2/A3 acceleration norm. A user can override it with `--cascade-accel-au-d2`, but the recommended mode is to let the code derive it from online SBDB parameters.
 
 ### Neo/Gravity Phasing
 
@@ -523,14 +539,15 @@ Starts at a declared cutoff from a topocentric angular orbit-determination fit
 to a pre-cutoff astrometry CSV. Each trial state is propagated through the same
 N-body force model used for the forecast, compared against observer-centered
 RA/Dec with an iterative light-time correction, and weighted from ADES/MPC
-uncertainty fields with conservative catalog/date floors. The optimizer seed is
+uncertainty fields with conservative catalog/date/station-quality floors. The optimizer seed is
 generated from pre-cutoff astrometry only via topocentric range-grid candidates
 and staged N-body endpoint-shooting candidates; Horizons asteroid vectors are
 not used as an OD seed.
-Observer velocity is used for first-order aberration, and covariance is inflated
-from held-out pre-cutoff residuals when enough observations are available.
-Residuals are reported by observation and summarized by station/date role before
-any forecast trust claim is accepted.
+Observer velocity is used for first-order aberration, DOP853 fits can use
+STM-composed line-of-sight partials, and covariance is inflated from held-out
+pre-cutoff residuals when enough observations are available. Residuals are
+reported raw and debiased by observation and summarized by station/catalog/date
+role before any forecast trust claim is accepted.
 Purpose: closest supported protocol to independent forecasting.
 Trust claim: strongest available in this repository, but still not a replacement
 for professional orbit determination.
@@ -627,7 +644,7 @@ labels.
 | `_phase_warp_displacement_au` | Applies the bounded RK4 position warp |
 | `_phase_modulated_acceleration_au_d2` | Applies continuous phasing acceleration for DOP853 |
 | `_solar_relativistic_correction_au_d2` | Computes the solar 1PN acceleration |
-| `_standard_nongrav_acceleration_au_d2` | Computes SBDB A1/A2 radial-transverse acceleration |
+| `_standard_nongrav_acceleration_au_d2` | Computes SBDB A1/A2/A3 radial-transverse-normal acceleration |
 | `_fetch_planetary_perturbers` | Retrieves base and refined Sun/planet/Moon ephemerides |
 | `_fetch_earth_position_for_frame` | Retrieves Earth vectors for distance validation |
 | `_integrate_cascade_dynamics` | Runs RK4 or DOP853 propagation |
@@ -756,33 +773,36 @@ These values are run-dependent because Horizons and SBDB are queried live. They 
 
 ### Latest Tier C Gate Status
 
-A fast Apophis Tier C smoke run on 2026-07-12 used a public MPC/SPICE-backed
+A compact Apophis Tier C smoke run on 2026-07-12 used a public MPC/SPICE-backed
 astrometry bundle with 506 source observations. The quality-balanced selector
-kept 36 observations spanning 28 stations and 7 astrometric catalogs, and the
-exact forecast-model polish was accepted. The run still failed the independent
-forecast gates and must not be reported as forecast evidence:
+kept 36 observations, the exact forecast-model polish was accepted, the DOP853
+variational-equation Jacobian was accepted, and the covariance transition used
+`stm_variational_state_transition_to_cutoff`. The run still failed the
+independent forecast gates and must not be reported as forecast evidence:
 
 | Gate or metric | Latest value |
 |---|---:|
 | Selection gate | `accepted` |
 | Exact forecast-model polish | `accepted` |
 | Integrator consistency gate | `accepted` |
-| Astrometry fit RMS | `5.69 arcsec` |
-| Astrometry holdout RMS | `1.68 arcsec` |
+| STM/variational OD status | `accepted` |
+| Astrometry fit RMS | `313.69 arcsec` |
+| Astrometry holdout RMS | `55.90 arcsec` |
+| Debias status | `accepted` |
+| Force-parameter gate | `rejected` |
 | Astrometry preforecast gate | `rejected` |
 | Tier C forecast trust | `rejected-forecast-gates` |
-| Horizons validation RMSE | `71,488,168 km` |
-| CAD-anchor RMSE | `68,507,968 km` |
-| Nearest CAD error | `2,009,010 km` |
+| Horizons validation RMSE | `138,936,277 km` |
+| CAD-anchor RMSE | `102,838,379 km` |
+| Nearest CAD error | `102,838,379 km` |
 
 This is a useful failure: the current code now distinguishes a diverse,
-SPICE-backed input selection and accepted exact-polish solve from a scientifically
-unacceptable OD/forecast result. The remaining problem is predictor fidelity, not
-metadata plumbing. The smoke run skipped covariance samples and plots, so it is
-only a fast gate diagnostic, not a full benchmark claim. Because it was produced
-before the orbital-tilt correction, regenerate it before citing any hypothesis
-diagnostic values from that report; the forecast rejection status itself remains
-the relevant trust conclusion.
+SPICE-backed input selection, accepted exact-polish solve, active STM
+linearization, and attempted-but-rejected optical force-parameter fit from a
+scientifically unacceptable OD/forecast result. The remaining problem is
+predictor fidelity, not metadata plumbing. The smoke run skipped plots and used
+a compact perturber/cadence configuration, so it is only a fast gate diagnostic,
+not a full benchmark claim.
 
 ## Scientific Limitations
 
