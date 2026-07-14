@@ -25,12 +25,16 @@ def main(argv: list[str] | None = None) -> int:
     bundle = args.bundle.expanduser().resolve()
     report_path = bundle / "report.json"
     neo.validate_report_file(report_path)
+    json_paths = sorted(path for path in bundle.glob("*.json") if path.name != "report.json")
+    for path in json_paths:
+        neo.validate_json_artifact(path)
     csv_paths = sorted(bundle.glob("table_*.csv"))
     if not csv_paths:
         raise neo.SchemaValidationError(f"No table_*.csv files found in {bundle}")
     for path in csv_paths:
         neo.validate_csv_table(path)
     print(f"validated {report_path}")
+    print(f"validated {len(json_paths)} auxiliary JSON artifacts")
     print(f"validated {len(csv_paths)} CSV tables")
     return 0
 

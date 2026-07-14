@@ -6,4 +6,3 @@ PySide6==6.11.0
 pytest==8.3.4
 scipy==1.15.3
 spiceypy==8.1.0
-tensorflow==2.21.0

@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ import pytest
 import asteroid_neo as neo
 import neo_infographic_viewer as viewer
 from tools import benchmark_neos as bench
+from tier_c_trust import evaluate_tier_c_trust
 
 
 FIXTURE_BUNDLE = Path(__file__).parent / "fixtures" / "dense_bundle"
@@ -123,6 +125,164 @@ def test_output_schema_validation_rejects_missing_required_column(tmp_path: Path
     table.write_text("jd_tdb,calendar_tdb\n2462240.5,A.D. 2029-Apr-14\n", encoding="utf-8")
     with pytest.raises(neo.SchemaValidationError):
         neo.validate_csv_table(table)
+
+
+def test_output_schema_validation_rejects_nonfinite_and_nonmonotonic_values(tmp_path: Path) -> None:
+    source = FIXTURE_BUNDLE / "table_dynamical_integrator_timeseries.csv"
+    rows = source.read_text(encoding="utf-8").splitlines()
+    nonfinite = tmp_path / "table_dynamical_integrator_timeseries.csv"
+    fields = rows[1].split(",")
+    fields[2] = "nan"
+    nonfinite.write_text("\n".join([rows[0], ",".join(fields), *rows[2:]]) + "\n", encoding="utf-8")
+    with pytest.raises(neo.SchemaValidationError, match="non-finite"):
+        neo.validate_csv_table(nonfinite)
+
+    duplicate = tmp_path / "duplicate" / "table_dynamical_integrator_timeseries.csv"
+    duplicate.parent.mkdir()
+    duplicate_rows = list(rows)
+    second = duplicate_rows[2].split(",")
+    second[0] = duplicate_rows[1].split(",")[0]
+    duplicate_rows[2] = ",".join(second)
+    duplicate.write_text("\n".join(duplicate_rows) + "\n", encoding="utf-8")
+    with pytest.raises(neo.SchemaValidationError, match="strictly increasing"):
+        neo.validate_csv_table(duplicate)
+
+
+def test_json_artifacts_are_strict_sanitized_and_registered(tmp_path: Path) -> None:
+    artifact = tmp_path / "threshold_report.json"
+    artifact.write_text(
+        '{"thresholds":{"rmse":NaN},"rows":[],"checks":[],"passed":false}',
+        encoding="utf-8",
+    )
+    with pytest.raises(neo.SchemaValidationError, match="non-standard JSON constant NaN"):
+        neo.validate_json_artifact(artifact)
+
+    neo.write_json_artifact(
+        artifact,
+        {"thresholds": {"rmse": float("nan")}, "rows": [], "checks": [], "passed": False},
+    )
+    payload = json.loads(artifact.read_text(encoding="utf-8"))
+    assert payload["thresholds"]["rmse"] is None
+
+    unknown = tmp_path / "unregistered_output.json"
+    unknown.write_text("{}", encoding="utf-8")
+    with pytest.raises(neo.SchemaValidationError, match="no registered JSON artifact schema"):
+        neo.validate_json_artifact(unknown)
+
+
+def test_grouped_astrometry_holdout_separates_complete_nights() -> None:
+    import numpy as np
+
+    jd = np.asarray([2460000.6 + night + offset for night in range(7) for offset in (0.01, 0.02)], dtype=float)
+    stations = np.asarray([f"S{index % 3}" for index in range(len(jd))], dtype=object)
+    mask, diagnostics = neo._grouped_astrometry_holdout_mask(jd, stations, 4, 8)
+    nights = np.floor(jd - 0.5).astype(int)
+    heldout_nights = set(nights[mask])
+    training_nights = set(nights[~mask])
+
+    assert diagnostics["astrometry_holdout_strategy"] == "grouped_night_station_block"
+    assert diagnostics["astrometry_holdout_grouping_status"] == "accepted"
+    assert len(heldout_nights) >= 2
+    assert heldout_nights.isdisjoint(training_nights)
+    assert not bool(mask[-1])
+
+
+def test_analytic_force_partials_match_numerical_derivatives() -> None:
+    import numpy as np
+
+    physical = neo.PhysicalParameters(
+        non_grav_a1_au_d2=5.0e-13,
+        non_grav_a2_au_d2=-2.9e-14,
+        non_grav_a3_au_d2=1.0e-15,
+        non_grav_alpha=1.0,
+        non_grav_k=0.0,
+        non_grav_m=2.0,
+        non_grav_r0_au=1.0,
+    )
+    dummy = SimpleNamespace(physical=physical)
+    r = np.asarray([0.92, -0.31, 0.08], dtype=float)
+    v = np.asarray([0.004, 0.012, -0.001], dtype=float)
+    mu = neo.GM_SUN_M3_S2 * neo.SECONDS_PER_DAY**2 / neo.AU_M**3
+
+    def numerical_jacobian(function: object) -> tuple[np.ndarray, np.ndarray]:
+        jac_r = np.zeros((3, 3), dtype=float)
+        jac_v = np.zeros((3, 3), dtype=float)
+        for index in range(3):
+            dr = np.zeros(3, dtype=float)
+            dr[index] = 1.0e-6
+            jac_r[:, index] = (function(r + dr, v) - function(r - dr, v)) / (2.0e-6)  # type: ignore[operator]
+            dv = np.zeros(3, dtype=float)
+            dv[index] = 1.0e-8
+            jac_v[:, index] = (function(r, v + dv) - function(r, v - dv)) / (2.0e-8)  # type: ignore[operator]
+        return jac_r, jac_v
+
+    gr_r, gr_v = neo._solar_relativistic_jacobian_au_d2(r, v, mu)
+    num_gr_r, num_gr_v = numerical_jacobian(lambda rp, vp: neo._solar_relativistic_correction_au_d2(rp, vp, mu))
+    assert gr_r == pytest.approx(num_gr_r, rel=2.0e-5, abs=1.0e-16)
+    assert gr_v == pytest.approx(num_gr_v, rel=2.0e-5, abs=1.0e-16)
+
+    ng_r, ng_v = neo._standard_nongrav_jacobian_au_d2(r, v, dummy)
+    num_ng_r, num_ng_v = numerical_jacobian(lambda rp, vp: neo._standard_nongrav_acceleration_au_d2(rp, vp, dummy))
+    assert ng_r == pytest.approx(num_ng_r, rel=2.0e-5, abs=1.0e-18)
+    assert ng_v == pytest.approx(num_ng_v, rel=2.0e-5, abs=1.0e-18)
+
+    parameter_partials = neo._standard_nongrav_parameter_partials_au_d2(r, v, dummy)
+    parameter_names = ("non_grav_a1_au_d2", "non_grav_a2_au_d2", "non_grav_a3_au_d2")
+    parameter_step = 1.0e-15
+    for index, name in enumerate(parameter_names):
+        nominal = float(getattr(physical, name) or 0.0)
+        plus = SimpleNamespace(physical=replace(physical, **{name: nominal + parameter_step}))
+        minus = SimpleNamespace(physical=replace(physical, **{name: nominal - parameter_step}))
+        numerical = (
+            neo._standard_nongrav_acceleration_au_d2(r, v, plus)
+            - neo._standard_nongrav_acceleration_au_d2(r, v, minus)
+        ) / (2.0 * parameter_step)
+        assert parameter_partials[:, index] == pytest.approx(numerical, rel=1.0e-8, abs=1.0e-12)
+
+
+def test_shared_tier_c_trust_contract_requires_every_gate() -> None:
+    metrics = {
+        "astrometry_preforecast_gate_status": "accepted",
+        "astrometry_fit_success": True,
+        "astrometry_fit_exact_polish_status": "accepted",
+        "astrometry_fit_integrator_consistency_status": "accepted",
+        "astrometry_fit_variational_equations_status": "accepted_analytic_force_light_time_aberration",
+        "astrometry_geometry_validation_status": "accepted",
+        "astrometry_observer_geometry_models": ["spice_itrf93_to_j2000_ecliptic"],
+        "astrometry_ephemeris_consistency_status": "accepted",
+        "astrometry_observation_count": 72,
+        "astrometry_arc_days": 180.0,
+        "astrometry_station_count": 12,
+        "astrometry_fit_rms_arcsec": 0.4,
+        "astrometry_fit_holdout_count": 8,
+        "astrometry_fit_holdout_rms_arcsec": 0.6,
+        "astrometry_holdout_strategy": "grouped_night_station_block",
+        "astrometry_branch_accepted_count": 2,
+        "astrometry_branch_ambiguity_status": "accepted",
+        "astrometry_branch_cutoff_position_spread_km": 100.0,
+        "astrometry_branch_cutoff_velocity_spread_m_s": 0.01,
+        "astrometry_force_parameter_gate_status": "not_applicable-fixed_model",
+        "astrometry_covariance_calibration_status": "heldout_residual_inflated",
+        "astrometry_state_covariance_transition_status": "stm_variational_state_transition_to_cutoff",
+        "od_covariance_forecast_status": "ok",
+        "od_covariance_width90_km_median_validation": 1000.0,
+        "validation_sample_count": 730,
+        "forecast_lead_time_days": 730.0,
+        "validation_rmse_km": 1000.0,
+        "cad_anchor_required": True,
+        "cad_anchor_scored_count": 1,
+        "cad_anchor_rmse_km": 500.0,
+        "nearest_cad_error_km": 100.0,
+        "sensitivity_sweep_count": 3,
+        "sensitivity_rmse_relative_drift": 0.01,
+        "sensitivity_cad_anchor_rmse_relative_drift": 0.01,
+    }
+    assert evaluate_tier_c_trust(metrics)["accepted"] is True
+
+    metrics["astrometry_branch_accepted_count"] = 0
+    rejected = evaluate_tier_c_trust(metrics)
+    assert rejected["accepted"] is False
+    assert "no admissible OD branch" in rejected["gate_failures"]
 
 
 def test_output_schema_validation_rejects_tier_b_origin_leak() -> None:
@@ -570,24 +730,30 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "astrometry_fit_debiased_rms_arcsec": 0.5,
             "astrometry_fit_debiased_holdout_rms_arcsec": 0.5,
             "astrometry_debias_status": "not-needed-no-supported-groups",
-            "astrometry_force_parameter_gate_status": "not_applicable-fixed_model",
-            "astrometry_preforecast_gate_status": "accepted",
-            "tier_c_forecast_trust_status": "accepted",
+                "astrometry_force_parameter_gate_status": "not_applicable-fixed_model",
+                "astrometry_preforecast_gate_status": "accepted",
+                "astrometry_fit_success": True,
+                "tier_c_forecast_trust_status": "accepted",
             "tier_c_forecast_rmse_gate_status": "accepted",
             "astrometry_fit_initial_guess_source": "observation_only_range_grid_multistart",
             "astrometry_fit_force_model": "same_nbody_force_model_as_forecast",
-            "astrometry_fit_exact_polish_status": "accepted",
-            "astrometry_fit_integrator_consistency_status": "accepted",
+                "astrometry_fit_exact_polish_status": "accepted",
+                "astrometry_fit_variational_equations_status": "accepted_analytic_force_light_time_aberration",
+                "astrometry_fit_integrator_consistency_status": "accepted",
             "astrometry_uses_horizons_seed": False,
-            "astrometry_observer_geometry_models": ["fixture_topocentric"],
-            "astrometry_covariance_calibration_status": "heldout_residual_inflated",
+                "astrometry_observer_geometry_models": ["fixture_topocentric"],
+                "astrometry_geometry_validation_status": "accepted",
+                "astrometry_ephemeris_consistency_status": "accepted",
+                "astrometry_holdout_strategy": "grouped_night_station_block",
+                "astrometry_covariance_calibration_status": "heldout_residual_inflated",
             "astrometry_state_covariance_transition_status": "stm_variational_state_transition_to_cutoff",
             "astrometry_branch_ambiguity_status": "accepted",
             "astrometry_branch_accepted_count": 2,
             "astrometry_branch_cutoff_position_spread_km": 100.0,
             "astrometry_branch_cutoff_velocity_spread_m_s": 0.01,
             "od_covariance_forecast_status": "ok",
-            "od_covariance_width90_km_median_validation": 10.0,
+                "od_covariance_width90_km_median_validation": 10.0,
+                "cad_anchor_scored_count": 2,
             "sensitivity_sweep_count": 2,
             "sensitivity_rmse_relative_drift": 0.01,
             "sensitivity_cad_anchor_rmse_relative_drift": 0.01,

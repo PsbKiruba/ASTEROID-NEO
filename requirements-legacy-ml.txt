@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# Legacy audit-only ML stack. Use an isolated CPython 3.12 environment.
+tensorflow==2.21.0
+pandas==2.2.3
+pyarrow==19.0.1

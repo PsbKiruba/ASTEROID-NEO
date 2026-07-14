@@ -15,6 +15,10 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import asteroid_neo as neo  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -178,7 +182,7 @@ def write_manifest(output_root: Path, runs: list[SweepRun], commands: list[list[
         }
         for run, command in zip(runs, commands)
     ]
-    (output_root / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    neo.write_json_artifact(output_root / "sweep_manifest.json", manifest)
     with (output_root / "sweep_manifest.csv").open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(manifest[0].keys()))
         writer.writeheader()
@@ -243,7 +247,7 @@ def write_existing_summary(output_root: Path, bundles: list[Path]) -> None:
     json_path = output_root / "existing_bundle_sensitivity_summary.json"
     csv_path = output_root / "existing_bundle_sensitivity_summary.csv"
     md_path = output_root / "existing_bundle_sensitivity_summary.md"
-    json_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    neo.write_json_artifact(json_path, rows)
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         writer.writeheader()

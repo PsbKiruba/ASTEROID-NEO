@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
+from tier_c_trust import evaluate_tier_c_trust
+
 
 try:
     from astropy import constants as _astropy_constants  # type: ignore
@@ -258,6 +260,104 @@ REPORT_DYNAMICS_REQUIRED = {
     "tables",
 }
 
+JSON_ARTIFACT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "synthetic_od_recovery_report.json": {
+        "root": dict,
+        "required": {
+            "passed",
+            "truth_state_au_d",
+            "fitted_state_au_d",
+            "position_error_km",
+            "velocity_error_m_s",
+            "fit_rms_arcsec",
+            "holdout_rms_arcsec",
+            "diagnostics",
+        },
+    },
+    "threshold_report.json": {
+        "root": dict,
+        "required": {"thresholds", "rows", "checks", "passed"},
+    },
+    "benchmark_manifest.json": {
+        "root": list,
+        "item_required": {"target", "profile", "output_dir", "command"},
+        "allow_empty": False,
+    },
+    "benchmark_failures.json": {
+        "root": list,
+        "item_required": {"target", "profile", "output_dir", "command"},
+        "allow_empty": False,
+    },
+    "sweep_manifest.json": {
+        "root": list,
+        "item_required": {"name", "output_dir", "command"},
+        "allow_empty": False,
+    },
+    "existing_bundle_sensitivity_summary.json": {
+        "root": list,
+        "item_required": {"bundle", "n_samples", "validation_rmse_km"},
+        "allow_empty": False,
+    },
+}
+
+
+def _strict_json_load(path: Path) -> Any:
+    def reject_constant(value: str) -> Any:
+        raise SchemaValidationError(f"{path} contains non-standard JSON constant {value}")
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
+    except json.JSONDecodeError as exc:
+        raise SchemaValidationError(f"{path} is not valid JSON: {exc}") from exc
+
+
+def _validate_finite_json(value: Any, location: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise SchemaValidationError(f"{location} contains a non-finite number")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                raise SchemaValidationError(f"{location} contains an invalid object key")
+            _validate_finite_json(item, f"{location}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_finite_json(item, f"{location}[{index}]")
+
+
+def validate_json_artifact(path: Path) -> None:
+    """Validate one generated JSON artifact using strict JSON and a registered schema."""
+    path = Path(path)
+    if not path.exists():
+        raise SchemaValidationError(f"Missing generated JSON artifact: {path}")
+    payload = _strict_json_load(path)
+    _validate_finite_json(payload, path.name)
+    if path.name == "report.json":
+        if not isinstance(payload, dict):
+            raise SchemaValidationError(f"{path} must contain a JSON object")
+        validate_report_dict(payload)
+        return
+    schema = JSON_ARTIFACT_SCHEMAS.get(path.name)
+    if schema is None:
+        raise SchemaValidationError(f"{path} has no registered JSON artifact schema")
+    root_type = schema["root"]
+    if not isinstance(payload, root_type):
+        raise SchemaValidationError(f"{path} must contain a JSON {root_type.__name__}")
+    required = set(schema.get("required", set()))
+    if required:
+        missing = sorted(required.difference(payload))
+        if missing:
+            raise SchemaValidationError(f"{path} is missing required keys: {', '.join(missing)}")
+    if isinstance(payload, list):
+        if not payload and not bool(schema.get("allow_empty", True)):
+            raise SchemaValidationError(f"{path} must not contain an empty list")
+        item_required = set(schema.get("item_required", set()))
+        for index, item in enumerate(payload):
+            if not isinstance(item, dict):
+                raise SchemaValidationError(f"{path} item {index} must be an object")
+            missing = sorted(item_required.difference(item))
+            if missing:
+                raise SchemaValidationError(f"{path} item {index} is missing keys: {', '.join(missing)}")
+
 
 def validate_csv_table(path: Path) -> None:
     """Validate one generated CSV table against generic and known table schemas."""
@@ -272,17 +372,105 @@ def validate_csv_table(path: Path) -> None:
         if len(fieldnames) != len(set(fieldnames)):
             raise SchemaValidationError(f"{path} has duplicate columns: {fieldnames}")
         required = TABLE_SCHEMAS.get(path.name)
+        if path.name.startswith("table_") and required is None:
+            raise SchemaValidationError(f"{path} has no registered output schema")
         if required:
             missing = sorted(required.difference(fieldnames))
             if missing:
                 raise SchemaValidationError(f"{path} is missing required columns: {', '.join(missing)}")
+        boolean_columns = {
+            "forecast_validation_sample",
+            "retained_for_fit",
+            "held_out",
+            "rejected",
+            "gate_accepted",
+            "global_gate_accepted",
+            "local_gate_accepted",
+        }
+        text_markers = (
+            "date",
+            "calendar",
+            "model",
+            "source",
+            "role",
+            "status",
+            "obsid",
+            "station",
+            "astcat",
+            "orbit_id",
+            "gate",
+        )
+        nonnegative_markers = (
+            "distance",
+            "width",
+            "sigma",
+            "light_time",
+            "topocentric_range",
+            "clone_count",
+            "point_count",
+        )
+        parsed_rows: list[dict[str, str]] = []
         row_count = 0
         for row_count, row in enumerate(reader, start=1):
             extra_values = row.get(None)
             if extra_values:
                 raise SchemaValidationError(f"{path} row {row_count} has extra CSV fields: {extra_values}")
+            parsed_rows.append({str(key): str(value or "").strip() for key, value in row.items() if key is not None})
+            for column in required or set():
+                value = str(row.get(column, "") or "").strip()
+                if not value:
+                    raise SchemaValidationError(f"{path} row {row_count} has an empty required field: {column}")
+                if column in boolean_columns:
+                    if value.lower() not in {"true", "false", "1", "0", "yes", "no"}:
+                        raise SchemaValidationError(f"{path} row {row_count} has an invalid boolean in {column}: {value}")
+                    continue
+                if any(marker in column.lower() for marker in text_markers):
+                    continue
+                try:
+                    number = float(value)
+                except ValueError as exc:
+                    raise SchemaValidationError(
+                        f"{path} row {row_count} has a nonnumeric value in {column}: {value}"
+                    ) from exc
+                if not math.isfinite(number):
+                    raise SchemaValidationError(f"{path} row {row_count} has a non-finite value in {column}: {value}")
+                if any(marker in column.lower() for marker in nonnegative_markers) and number < 0.0:
+                    raise SchemaValidationError(f"{path} row {row_count} has a negative physical quantity in {column}: {value}")
         if row_count == 0:
             raise SchemaValidationError(f"{path} has a header but no data rows")
+        if "jd_tdb" in fieldnames and len(parsed_rows) >= 2:
+            jd_values = [float(row["jd_tdb"]) for row in parsed_rows]
+            pairs = list(zip(jd_values, jd_values[1:]))
+            invalid = (
+                any(right < left for left, right in pairs)
+                if path.name == "table_tier_c_astrometry_residuals.csv"
+                else any(right <= left for left, right in pairs)
+            )
+            if invalid:
+                qualifier = "nondecreasing" if path.name == "table_tier_c_astrometry_residuals.csv" else "strictly increasing"
+                raise SchemaValidationError(f"{path} jd_tdb values must be {qualifier}")
+        for row_number, row in enumerate(parsed_rows, start=1):
+            if {"od_covariance_p05_km", "od_covariance_p50_km", "od_covariance_p95_km"}.issubset(row):
+                p05 = float(row["od_covariance_p05_km"])
+                p50 = float(row["od_covariance_p50_km"])
+                p95 = float(row["od_covariance_p95_km"])
+                if not p05 <= p50 <= p95:
+                    raise SchemaValidationError(f"{path} row {row_number} has unordered covariance quantiles")
+            if {"conformal_lo_au", "surrogate_distance_au", "conformal_hi_au"}.issubset(row):
+                if not float(row["conformal_lo_au"]) <= float(row["surrogate_distance_au"]) <= float(row["conformal_hi_au"]):
+                    raise SchemaValidationError(f"{path} row {row_number} has an invalid conformal interval")
+            if path.name == "table_tier_c_astrometry_residuals.csv":
+                role = row["fit_role"]
+                retained = row["retained_for_fit"].lower() in {"true", "1", "yes"}
+                held_out = row["held_out"].lower() in {"true", "1", "yes"}
+                rejected = row["rejected"].lower() in {"true", "1", "yes"}
+                if sum((retained, held_out, rejected)) != 1:
+                    raise SchemaValidationError(f"{path} row {row_number} must have exactly one astrometry role")
+                expected_role = "holdout" if held_out else "retained" if retained else "rejected"
+                if role != expected_role:
+                    raise SchemaValidationError(
+                        f"{path} row {row_number} fit_role={role!r} disagrees with role booleans"
+                    )
 
 
 def validate_report_dict(report: dict[str, Any]) -> None:
@@ -290,6 +478,11 @@ def validate_report_dict(report: dict[str, Any]) -> None:
     missing = sorted(REPORT_REQUIRED_TOP_LEVEL.difference(report))
     if missing:
         raise SchemaValidationError(f"report is missing required top-level keys: {', '.join(missing)}")
+    for key in ("standard", "hypothesis", "object"):
+        if not isinstance(report.get(key), dict):
+            raise SchemaValidationError(f"report.{key} must be an object")
+    if not str(report.get("generated_utc", "")).strip() or not str(report.get("target", "")).strip():
+        raise SchemaValidationError("report generated_utc and target must be non-empty")
     dynamics = report.get("dynamics")
     if dynamics is not None:
         if not isinstance(dynamics, dict):
@@ -297,13 +490,30 @@ def validate_report_dict(report: dict[str, Any]) -> None:
         missing_dyn = sorted(REPORT_DYNAMICS_REQUIRED.difference(dynamics))
         if missing_dyn:
             raise SchemaValidationError(f"report.dynamics is missing required keys: {', '.join(missing_dyn)}")
-        if int(dynamics.get("n_samples", 0)) <= 1:
-            raise SchemaValidationError("report.dynamics.n_samples must be greater than one")
-        if not isinstance(dynamics.get("tables"), list):
-            raise SchemaValidationError("report.dynamics.tables must be a list")
         diagnostics = dynamics.get("numerical_diagnostics", {})
         if not isinstance(diagnostics, dict):
             raise SchemaValidationError("report.dynamics.numerical_diagnostics must be an object")
+        if diagnostics.get("benchmark_runtime_status") == "failed":
+            if int(dynamics.get("n_samples", -1)) != 0:
+                raise SchemaValidationError("benchmark failure reports must contain zero dynamics samples")
+            if dynamics.get("validation_mae_km") is not None or dynamics.get("validation_rmse_km") is not None:
+                raise SchemaValidationError("benchmark failure reports must not fabricate validation metrics")
+            if not str(diagnostics.get("benchmark_failure_kind", "")).strip():
+                raise SchemaValidationError("benchmark failure reports must identify the failure kind")
+            if not str(diagnostics.get("trust_claim", "")).startswith("not forecast evidence"):
+                raise SchemaValidationError("benchmark failure reports must reject forecast trust")
+            return
+        if int(dynamics.get("n_samples", 0)) <= 1:
+            raise SchemaValidationError("report.dynamics.n_samples must be greater than one")
+        for metric in ("validation_mae_km", "validation_rmse_km"):
+            try:
+                value = float(dynamics.get(metric))
+            except (TypeError, ValueError) as exc:
+                raise SchemaValidationError(f"report.dynamics.{metric} must be numeric") from exc
+            if not math.isfinite(value) or value < 0.0:
+                raise SchemaValidationError(f"report.dynamics.{metric} must be finite and nonnegative")
+        if not isinstance(dynamics.get("tables"), list):
+            raise SchemaValidationError("report.dynamics.tables must be a list")
         tier = str(diagnostics.get("forecast_tier", ""))
         if tier in {"A", "B", "C"}:
             required_diag = {
@@ -331,22 +541,55 @@ def validate_report_dict(report: dict[str, Any]) -> None:
                 raise SchemaValidationError("Tier C reports must not use a Horizons asteroid state as an OD seed")
             if diagnostics.get("astrometry_fit_initial_guess_source") != "observation_only_range_grid_multistart":
                 raise SchemaValidationError("Tier C reports must use the observation-only OD seed initializer")
+            required_tier_c = {
+                "astrometry_fit_success",
+                "astrometry_fit_exact_polish_status",
+                "astrometry_fit_variational_equations_status",
+                "astrometry_geometry_validation_status",
+                "astrometry_ephemeris_consistency_status",
+                "astrometry_holdout_strategy",
+                "astrometry_branch_accepted_count",
+                "astrometry_state_covariance_transition_status",
+                "od_covariance_forecast_status",
+                "tier_c_forecast_trust_status",
+            }
+            missing_tier_c = sorted(required_tier_c.difference(diagnostics))
+            if missing_tier_c:
+                raise SchemaValidationError(
+                    "Tier C report is missing trust-contract diagnostics: " + ", ".join(missing_tier_c)
+                )
+            if diagnostics.get("tier_c_forecast_trust_status") == "accepted":
+                trust_metrics = dict(diagnostics)
+                trust_metrics.update(
+                    {
+                        "validation_rmse_km": dynamics.get("validation_rmse_km"),
+                        "cad_anchor_required": True,
+                        "cad_anchor_rmse_km": diagnostics.get("cad_anchor_integrated_rmse_km"),
+                        "nearest_cad_error_km": dynamics.get("cad_validation_error_km"),
+                    }
+                )
+                trust_result = evaluate_tier_c_trust(trust_metrics)
+                if not trust_result["accepted"]:
+                    raise SchemaValidationError(
+                        "Tier C report claims acceptance but fails the shared trust contract: "
+                        + ", ".join(trust_result["gate_failures"])
+                    )
         if tier == "A" and diagnostics.get("trust_claim") != "not forecast evidence":
             raise SchemaValidationError("Tier A reports must be marked as not forecast evidence")
 
 
 def validate_report_file(path: Path) -> None:
     path = Path(path)
-    if not path.exists():
-        raise SchemaValidationError(f"Missing generated JSON report: {path}")
-    validate_report_dict(json.loads(path.read_text(encoding="utf-8")))
+    validate_json_artifact(path)
+    for table_path in sorted(path.parent.glob("table_*.csv")):
+        validate_csv_table(table_path)
 
 
 def validate_output_artifacts(report: AnalysisReport, json_path: Path | None = None) -> None:
     """Validate generated JSON and CSV outputs referenced by a report object."""
     if json_path is not None:
         validate_report_file(json_path)
-    validate_report_dict(json.loads(json.dumps(report, default=_json_default)))
+    validate_report_dict(_json_sanitize(report))
     generated_reports: list[Any] = []
     if report.dynamics is not None:
         generated_reports.append(report.dynamics)
@@ -391,6 +634,11 @@ class PhysicalParameters:
     non_grav_a1_au_d2: float | None = None
     non_grav_a2_au_d2: float | None = None
     non_grav_a3_au_d2: float | None = None
+    non_grav_alpha: float | None = None
+    non_grav_k: float | None = None
+    non_grav_m: float | None = None
+    non_grav_n: float | None = None
+    non_grav_r0_au: float | None = None
 
 
 @dataclass(frozen=True)
@@ -976,6 +1224,11 @@ def parse_sbdb(sbdb: dict[str, Any]) -> tuple[OrbitElements, PhysicalParameters,
         non_grav_a1_au_d2=_to_float(model.get("A1", {}).get("value")),
         non_grav_a2_au_d2=_to_float(model.get("A2", {}).get("value")),
         non_grav_a3_au_d2=_to_float(model.get("A3", {}).get("value")),
+        non_grav_alpha=_to_float(model.get("ALN", {}).get("value")),
+        non_grav_k=_to_float(model.get("NK", {}).get("value")),
+        non_grav_m=_to_float(model.get("NM", {}).get("value")),
+        non_grav_n=_to_float(model.get("NN", {}).get("value")),
+        non_grav_r0_au=_to_float(model.get("R0", {}).get("value")),
     )
     return elements, params, sbdb["object"], orbit.get("covariance")
 
@@ -3399,6 +3652,8 @@ def _sbdb_covariance_nominal_map(neo: NEOObject) -> dict[str, float]:
         out.setdefault("A1", float(neo.physical.non_grav_a1_au_d2))
     if neo.physical.non_grav_a2_au_d2 is not None:
         out.setdefault("A2", float(neo.physical.non_grav_a2_au_d2))
+    if neo.physical.non_grav_a3_au_d2 is not None:
+        out.setdefault("A3", float(neo.physical.non_grav_a3_au_d2))
     return out
 
 
@@ -3913,6 +4168,79 @@ def _solar_relativistic_correction_au_d2(r_rel_au: Any, v_rel_au_d: Any, mu_au3_
     return factor * ((4.0 * float(mu_au3_d2) / r_norm - v2) * r + 4.0 * rv * v)
 
 
+def _point_mass_object_position_jacobian_au_d2(relative_body_minus_object_au: Any, mu_au3_d2: float) -> Any:
+    """Derivative of ``mu * (body-object) / |body-object|^3`` by object position."""
+    import numpy as np
+
+    rel = np.asarray(relative_body_minus_object_au, dtype=float)
+    radius = max(float(np.linalg.norm(rel)), 1.0e-300)
+    identity = np.eye(3, dtype=float)
+    return float(mu_au3_d2) * (-identity / radius**3 + 3.0 * np.outer(rel, rel) / radius**5)
+
+
+def _solar_relativistic_jacobian_au_d2(r_rel_au: Any, v_rel_au_d: Any, mu_au3_d2: float) -> tuple[Any, Any]:
+    """Analytic position and velocity partials of the solar 1PN correction."""
+    import numpy as np
+
+    r = np.asarray(r_rel_au, dtype=float)
+    v = np.asarray(v_rel_au_d, dtype=float)
+    radius = max(float(np.linalg.norm(r)), 1.0e-300)
+    identity = np.eye(3, dtype=float)
+    mu = float(mu_au3_d2)
+    c_au_d = C_M_S * SECONDS_PER_DAY / AU_M
+    scale = mu / (c_au_d * c_au_d)
+    inv_r3 = radius**-3
+    v2 = float(np.dot(v, v))
+    rv = float(np.dot(r, v))
+    scalar = 4.0 * mu / radius - v2
+    vector = scalar * r + 4.0 * rv * v
+    grad_inv_r3 = -3.0 * r / radius**5
+    grad_scalar_r = -4.0 * mu * r / radius**3
+    dvector_dr = scalar * identity + np.outer(r, grad_scalar_r) + 4.0 * np.outer(v, v)
+    dvector_dv = -2.0 * np.outer(r, v) + 4.0 * np.outer(v, r) + 4.0 * rv * identity
+    jac_r = scale * (np.outer(vector, grad_inv_r3) + inv_r3 * dvector_dr)
+    jac_v = scale * inv_r3 * dvector_dv
+    return jac_r, jac_v
+
+
+def _nongrav_radial_law(radius_au: float, physical: PhysicalParameters) -> tuple[float, float]:
+    """Return the SBDB Marsden-style radial law and its radius derivative."""
+    radius = max(float(radius_au), 1.0e-12)
+    alpha = float(physical.non_grav_alpha if physical.non_grav_alpha is not None else 1.0)
+    exponent_k = float(physical.non_grav_k if physical.non_grav_k is not None else 0.0)
+    exponent_m = float(physical.non_grav_m if physical.non_grav_m is not None else 2.0)
+    exponent_n = float(physical.non_grav_n if physical.non_grav_n is not None else 5.093)
+    r0 = max(float(physical.non_grav_r0_au if physical.non_grav_r0_au is not None else 1.0), 1.0e-12)
+    x = radius / r0
+    bracket = 1.0 + x**exponent_n
+    value = alpha * x ** (-exponent_m) * bracket ** (-exponent_k)
+    logarithmic_derivative = -exponent_m / radius
+    if exponent_k != 0.0 and exponent_n != 0.0:
+        logarithmic_derivative -= exponent_k * exponent_n * x**exponent_n / (radius * bracket)
+    return float(value), float(value * logarithmic_derivative)
+
+
+def _standard_nongrav_parameter_partials_au_d2(
+    r_rel_au: Any,
+    v_rel_au_d: Any,
+    neo: NEOObject,
+) -> Any:
+    """Return d(acceleration)/d(A1,A2,A3) for the active SBDB law."""
+    import numpy as np
+
+    r = np.asarray(r_rel_au, dtype=float)
+    v = np.asarray(v_rel_au_d, dtype=float)
+    radius = max(float(np.linalg.norm(r)), 1.0e-12)
+    rhat = r / radius
+    transverse = v - float(np.dot(v, rhat)) * rhat
+    transverse_norm = max(float(np.linalg.norm(transverse)), 1.0e-12)
+    that = transverse / transverse_norm
+    normal = np.cross(rhat, that)
+    normal = normal / max(float(np.linalg.norm(normal)), 1.0e-12)
+    radial_law, _ = _nongrav_radial_law(radius, neo.physical)
+    return radial_law * np.column_stack([rhat, that, normal])
+
+
 def _standard_nongrav_acceleration_au_d2(r_rel_au: Any, v_rel_au_d: Any, neo: NEOObject) -> Any:
     import numpy as np
 
@@ -3921,17 +4249,53 @@ def _standard_nongrav_acceleration_au_d2(r_rel_au: Any, v_rel_au_d: Any, neo: NE
     a3 = neo.physical.non_grav_a3_au_d2
     if a1 is None and a2 is None and a3 is None:
         return np.zeros(3, dtype=float)
+    parameter_partials = _standard_nongrav_parameter_partials_au_d2(r_rel_au, v_rel_au_d, neo)
+    parameters = np.asarray([float(a1 or 0.0), float(a2 or 0.0), float(a3 or 0.0)], dtype=float)
+    return parameter_partials @ parameters
+
+
+def _standard_nongrav_jacobian_au_d2(r_rel_au: Any, v_rel_au_d: Any, neo: NEOObject) -> tuple[Any, Any]:
+    """Analytic state partials of the SBDB A1/A2/A3 acceleration model."""
+    import numpy as np
+
+    a1 = float(neo.physical.non_grav_a1_au_d2 or 0.0)
+    a2 = float(neo.physical.non_grav_a2_au_d2 or 0.0)
+    a3 = float(neo.physical.non_grav_a3_au_d2 or 0.0)
+    if a1 == 0.0 and a2 == 0.0 and a3 == 0.0:
+        return np.zeros((3, 3), dtype=float), np.zeros((3, 3), dtype=float)
+
     r = np.asarray(r_rel_au, dtype=float)
     v = np.asarray(v_rel_au_d, dtype=float)
-    r_norm = max(float(np.linalg.norm(r)), 1e-300)
-    rhat = r / r_norm
-    transverse = v - float(np.dot(v, rhat)) * rhat
-    t_norm = max(float(np.linalg.norm(transverse)), 1e-300)
-    that = transverse / t_norm
+    radius = max(float(np.linalg.norm(r)), 1.0e-12)
+    identity = np.eye(3, dtype=float)
+    rhat = r / radius
+    drhat_dr = (identity - np.outer(rhat, rhat)) / radius
+    radial_speed = float(np.dot(v, rhat))
+    transverse = v - radial_speed * rhat
+    transverse_norm = max(float(np.linalg.norm(transverse)), 1.0e-12)
+    that = transverse / transverse_norm
+    dtransverse_dv = identity - np.outer(rhat, rhat)
+    dtransverse_dr = -(np.outer(rhat, v) + radial_speed * identity) @ drhat_dr
+    dthat_dtransverse = (identity - np.outer(that, that)) / transverse_norm
+    dthat_dr = dthat_dtransverse @ dtransverse_dr
+    dthat_dv = dthat_dtransverse @ dtransverse_dv
+
+    def skew(vector: Any) -> Any:
+        x, y, z = np.asarray(vector, dtype=float)
+        return np.asarray([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=float)
+
     normal = np.cross(rhat, that)
-    normal = normal / max(float(np.linalg.norm(normal)), 1.0e-300)
-    scale = 1.0 / (r_norm * r_norm)
-    return scale * ((float(a1 or 0.0) * rhat) + (float(a2 or 0.0) * that) + (float(a3 or 0.0) * normal))
+    normal = normal / max(float(np.linalg.norm(normal)), 1.0e-12)
+    dnormal_dr = -skew(that) @ drhat_dr + skew(rhat) @ dthat_dr
+    dnormal_dv = skew(rhat) @ dthat_dv
+    radial_law, radial_law_derivative = _nongrav_radial_law(radius, neo.physical)
+    direction = a1 * rhat + a2 * that + a3 * normal
+    grad_radial_law = radial_law_derivative * rhat
+    jac_r = np.outer(direction, grad_radial_law) + radial_law * (
+        a1 * drhat_dr + a2 * dthat_dr + a3 * dnormal_dr
+    )
+    jac_v = radial_law * (a2 * dthat_dv + a3 * dnormal_dv)
+    return jac_r, jac_v
 
 
 def _parse_nbody_bodies(text: str) -> list[str]:
@@ -4543,6 +4907,79 @@ def _filter_astrometry_rows(obs: dict[str, Any], mask: Any) -> dict[str, Any]:
     return filtered
 
 
+def _grouped_astrometry_holdout_mask(
+    obs_jd: Any,
+    stations: Any,
+    requested_observations: int,
+    min_training_observations: int,
+) -> tuple[Any, dict[str, Any]]:
+    """Hold out complete observing nights, preserving the latest night for fitting."""
+    import numpy as np
+
+    jd = np.asarray(obs_jd, dtype=float)
+    station = np.asarray(stations, dtype=object)
+    mask = np.zeros(len(jd), dtype=bool)
+    if len(jd) == 0 or int(requested_observations) <= 0:
+        return mask, {
+            "astrometry_holdout_strategy": "grouped_night_station_block",
+            "astrometry_holdout_night_count": 0,
+            "astrometry_holdout_station_count": 0,
+        }
+
+    nights = np.floor(jd - 0.5).astype(int)
+    ordered_nights = sorted({int(value) for value in nights})
+    eligible_nights = ordered_nights[:-1]
+    if len(eligible_nights) < 2:
+        return mask, {
+            "astrometry_holdout_strategy": "grouped_night_station_block",
+            "astrometry_holdout_night_count": 0,
+            "astrometry_holdout_station_count": 0,
+            "astrometry_holdout_grouping_status": "rejected-fewer-than-three-observing-nights",
+        }
+
+    target_rows = max(2, int(requested_observations))
+    rows_per_night = {night: int(np.count_nonzero(nights == night)) for night in eligible_nights}
+    median_rows = max(1, int(round(float(np.median(list(rows_per_night.values()))))))
+    target_nights = min(len(eligible_nights), max(2, int(math.ceil(target_rows / median_rows))))
+    slot_indices = sorted(
+        {
+            min(len(eligible_nights) - 1, max(0, int(round((slot + 1) * len(eligible_nights) / (target_nights + 1))) - 1))
+            for slot in range(target_nights)
+        }
+    )
+    selected_nights = [eligible_nights[index] for index in slot_indices]
+    for night in selected_nights:
+        mask |= nights == night
+
+    remaining = [night for night in eligible_nights if night not in selected_nights]
+    while int(np.count_nonzero(mask)) < target_rows and remaining:
+        selected_jd = np.asarray(selected_nights, dtype=float)
+        next_night = max(
+            remaining,
+            key=lambda value: float(np.min(np.abs(selected_jd - float(value)))) if len(selected_jd) else float("inf"),
+        )
+        selected_nights.append(next_night)
+        remaining.remove(next_night)
+        mask |= nights == next_night
+
+    while int(np.count_nonzero(~mask)) < int(min_training_observations) and selected_nights:
+        removed = selected_nights.pop()
+        mask[nights == removed] = False
+    if len(selected_nights) < 2 or int(np.count_nonzero(mask)) < 2:
+        mask[:] = False
+        selected_nights = []
+
+    heldout_stations = {str(value) for value in station[mask] if str(value)}
+    return mask, {
+        "astrometry_holdout_strategy": "grouped_night_station_block",
+        "astrometry_holdout_night_count": int(len(selected_nights)),
+        "astrometry_holdout_nights": [int(value) for value in sorted(selected_nights)],
+        "astrometry_holdout_station_count": int(len(heldout_stations)),
+        "astrometry_holdout_stations_grouped": sorted(heldout_stations),
+        "astrometry_holdout_grouping_status": "accepted" if selected_nights else "rejected-insufficient-independent-groups",
+    }
+
+
 def _fit_pre_cutoff_astrometric_state(
     astrometry_csv: Path,
     cutoff_jd: float,
@@ -4634,6 +5071,7 @@ def _fit_pre_cutoff_astrometric_state(
             "velocity": _make_vector_interpolator(body_jd, body["velocities_au_d"]),
         }
     sun_runtime_variational = perturber_runtime_variational.get("sun")
+    variational_neo = neo
 
     def variational_rhs_state(t_jd: float, state_arr: Any) -> Any:
         r = np.asarray(state_arr[:3], dtype=float)
@@ -4654,7 +5092,9 @@ def _fit_pre_cutoff_astrometric_state(
             cascade_r = r
             cascade_v = v
 
-        for body_runtime in perturber_runtime_variational.values():
+        for body_name, body_runtime in perturber_runtime_variational.items():
+            if frame == "heliocentric" and body_name == "sun":
+                continue
             r_body = body_runtime["position"](t_jd)
             rel = r_body - r
             rel_norm = max(float(np.linalg.norm(rel)), 1.0e-300)
@@ -4666,9 +5106,9 @@ def _fit_pre_cutoff_astrometric_state(
         if include_relativity:
             acc += _solar_relativistic_correction_au_d2(cascade_r, cascade_v, mu_sun_fit)
         if include_standard_nongrav:
-            acc += _standard_nongrav_acceleration_au_d2(cascade_r, cascade_v, neo)
+            acc += _standard_nongrav_acceleration_au_d2(cascade_r, cascade_v, variational_neo)
         if hypothesis is not None:
-            cascade_acc = _cascade_acceleration_au_d2(cascade_r, cascade_v, neo, hypothesis, weights, cascade_accel_au_d2)
+            cascade_acc = _cascade_acceleration_au_d2(cascade_r, cascade_v, variational_neo, hypothesis, weights, cascade_accel_au_d2)
             acc += cascade_acc + _phase_modulated_acceleration_au_d2(cascade_acc, hypothesis, phase_warp_gain)
         return np.concatenate([v, acc])
 
@@ -4676,14 +5116,39 @@ def _fit_pre_cutoff_astrometric_state(
         state_vec = np.asarray(state_arr, dtype=float)
         jac = np.zeros((6, 6), dtype=float)
         jac[:3, 3:] = np.eye(3)
-        base_scale = np.maximum(np.abs(state_vec), np.asarray([1.0, 1.0, 1.0, 1.0e-3, 1.0e-3, 1.0e-3], dtype=float))
-        for dim in range(6):
-            step = max(float(base_scale[dim]) * 1.0e-6, 1.0e-8 if dim < 3 else 1.0e-10)
-            delta = np.zeros(6, dtype=float)
-            delta[dim] = step
-            plus = variational_rhs_state(t_jd, state_vec + delta)[3:6]
-            minus = variational_rhs_state(t_jd, state_vec - delta)[3:6]
-            jac[3:6, dim] = (plus - minus) / (2.0 * step)
+        r = state_vec[:3]
+        v = state_vec[3:6]
+        if frame == "barycentric":
+            if sun_runtime_variational is not None:
+                r_sun = sun_runtime_variational["position"](t_jd)
+                v_sun = sun_runtime_variational["velocity"](t_jd)
+            else:
+                r_sun = np.zeros(3, dtype=float)
+                v_sun = np.zeros(3, dtype=float)
+            cascade_r = r - r_sun
+            cascade_v = v - v_sun
+        else:
+            cascade_r = r
+            cascade_v = v
+            jac[3:6, :3] += _point_mass_object_position_jacobian_au_d2(-r, mu_sun_fit)
+
+        for body_name, body_runtime in perturber_runtime_variational.items():
+            if frame == "heliocentric" and body_name == "sun":
+                continue
+            rel = body_runtime["position"](t_jd) - r
+            jac[3:6, :3] += _point_mass_object_position_jacobian_au_d2(rel, body_runtime["mu"])
+        if include_relativity:
+            gr_r, gr_v = _solar_relativistic_jacobian_au_d2(cascade_r, cascade_v, mu_sun_fit)
+            jac[3:6, :3] += gr_r
+            jac[3:6, 3:6] += gr_v
+        if include_standard_nongrav:
+            ng_r, ng_v = _standard_nongrav_jacobian_au_d2(cascade_r, cascade_v, variational_neo)
+            jac[3:6, :3] += ng_r
+            jac[3:6, 3:6] += ng_v
+        if hypothesis is not None and any(abs(value) > 0.0 for value in weights):
+            raise SourceError(
+                "analytic Tier C variational equations require zero hypothesis-cascade vector weights"
+            )
         return jac
 
     def propagate_state_between_with_stm(
@@ -4780,6 +5245,78 @@ def _fit_pre_cutoff_astrometric_state(
             states_out[out_idx] = states_path[path_idx]
             stms_out[out_idx] = stms_path[path_idx]
         return states_out, stms_out
+
+    def propagate_to_observations_with_force_sensitivities(
+        state: Any,
+        mask: Any,
+        force_scale: Any,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+    ) -> tuple[Any, Any]:
+        """Propagate state and analytic sensitivities to state+A1/A2/A3."""
+        state_arr = np.asarray(state, dtype=float)
+        mask_arr = np.asarray(mask, dtype=bool)
+        force_scale_arr = np.asarray(force_scale, dtype=float)
+        target_jd = obs_jd[mask_arr]
+        if force_scale_arr.shape != (3,):
+            raise SourceError("force sensitivity scale must contain A1, A2, and A3")
+        if len(target_jd) == 0:
+            return np.empty((0, 6), dtype=float), np.empty((0, 6, 9), dtype=float)
+        prop_jd_desc = np.unique(np.concatenate([target_jd, np.asarray([fit_epoch_jd], dtype=float)]))[::-1]
+        initial_sensitivity = np.zeros((6, 9), dtype=float)
+        initial_sensitivity[:, :6] = np.eye(6, dtype=float)
+        if len(prop_jd_desc) == 1:
+            return (
+                np.repeat(state_arr.reshape(1, 6), len(target_jd), axis=0),
+                np.repeat(initial_sensitivity.reshape(1, 6, 9), len(target_jd), axis=0),
+            )
+        try:
+            from scipy.integrate import solve_ivp  # type: ignore
+        except Exception as exc:
+            raise SourceError("force-sensitivity propagation requires scipy.integrate.solve_ivp") from exc
+
+        def aug_rhs(t_value: float, aug_state: Any) -> Any:
+            y = np.asarray(aug_state[:6], dtype=float)
+            sensitivity = np.asarray(aug_state[6:], dtype=float).reshape(6, 9)
+            ydot = variational_rhs_state(t_value, y)
+            sensitivity_dot = variational_force_jacobian(t_value, y) @ sensitivity
+            if frame == "barycentric" and sun_runtime_variational is not None:
+                relative_position = y[:3] - sun_runtime_variational["position"](t_value)
+                relative_velocity = y[3:6] - sun_runtime_variational["velocity"](t_value)
+            else:
+                relative_position = y[:3]
+                relative_velocity = y[3:6]
+            force_partials = _standard_nongrav_parameter_partials_au_d2(
+                relative_position,
+                relative_velocity,
+                variational_neo,
+            )
+            sensitivity_dot[3:6, 6:9] += force_partials * force_scale_arr[None, :]
+            return np.concatenate([ydot, sensitivity_dot.reshape(-1)])
+
+        y0 = np.concatenate([state_arr, initial_sensitivity.reshape(-1)])
+        sol = solve_ivp(
+            aug_rhs,
+            (float(prop_jd_desc[0]), float(prop_jd_desc[-1])),
+            y0,
+            method="DOP853",
+            t_eval=prop_jd_desc,
+            rtol=float(integrator_rtol if rtol_override is None else rtol_override),
+            atol=float(integrator_atol if atol_override is None else atol_override),
+            max_step=max(float(max_step_days if max_step_override is None else max_step_override), 1.0e-4),
+        )
+        if not sol.success:
+            raise SourceError(f"force-sensitivity observation propagation failed: {sol.message}")
+        states_path = np.asarray(sol.y[:6, :].T, dtype=float)
+        sensitivities_path = np.asarray(sol.y[6:, :].T, dtype=float).reshape(len(prop_jd_desc), 6, 9)
+        states_out = np.zeros((len(target_jd), 6), dtype=float)
+        sensitivities_out = np.zeros((len(target_jd), 6, 9), dtype=float)
+        for out_idx, jd_value in enumerate(target_jd):
+            path_idx = int(np.argmin(np.abs(prop_jd_desc - float(jd_value))))
+            states_out[out_idx] = states_path[path_idx]
+            sensitivities_out[out_idx] = sensitivities_path[path_idx]
+        return states_out, sensitivities_out
 
     def propagate_to_observations(
         state: Any,
@@ -5314,6 +5851,56 @@ def _fit_pre_cutoff_astrometric_state(
 
         return residuals
 
+    def apparent_residual_jacobian(states: Any, sensitivities: Any, mask_arr: Any) -> Any:
+        mask_arr = np.asarray(mask_arr, dtype=bool)
+        use_los = los[mask_arr]
+        use_observer = observer[mask_arr]
+        use_observer_velocity = observer_velocity[mask_arr]
+        use_sigma_arcsec = sigma_arcsec[mask_arr]
+        bases = [tangent_basis(row) for row in use_los]
+        rows: list[Any] = []
+        pos = np.asarray(states[:, :3], dtype=float)
+        vel = np.asarray(states[:, 3:6], dtype=float)
+        emit_pos = pos.copy()
+        emit_partial = np.asarray(sensitivities[:, :3, :], dtype=float).copy()
+        position_partial = np.asarray(sensitivities[:, :3, :], dtype=float)
+        velocity_partial = np.asarray(sensitivities[:, 3:6, :], dtype=float)
+        light_time_days = np.zeros(len(pos), dtype=float)
+        for _ in range(3):
+            rel_iter = emit_pos - use_observer
+            rel_iter_norm = np.maximum(np.linalg.norm(rel_iter, axis=1), 1.0e-300)
+            rel_iter_unit = rel_iter / rel_iter_norm[:, None]
+            light_time_days = rel_iter_norm / max(c_au_d, 1.0e-300)
+            light_time_partial = np.einsum("ij,ijk->ik", rel_iter_unit, emit_partial) / max(c_au_d, 1.0e-300)
+            emit_pos = pos - vel * light_time_days[:, None]
+            emit_partial = (
+                position_partial
+                - light_time_days[:, None, None] * velocity_partial
+                - np.einsum("ij,ik->ijk", vel, light_time_partial)
+            )
+        rel = emit_pos - use_observer
+        ranges = np.maximum(np.linalg.norm(rel, axis=1), 1.0e-300)
+        unit = rel / ranges[:, None]
+        identity = np.eye(3, dtype=float)
+        for idx, (east, north) in enumerate(bases):
+            unit_partial = (identity - np.outer(unit[idx], unit[idx])) @ emit_partial[idx] / float(ranges[idx])
+            beta = use_observer_velocity[idx] / max(c_au_d, 1.0e-300)
+            projection = float(np.dot(unit[idx], beta))
+            apparent_raw = (1.0 - projection) * unit[idx] + beta
+            apparent_norm = max(float(np.linalg.norm(apparent_raw)), 1.0e-300)
+            apparent = apparent_raw / apparent_norm
+            raw_partial_by_unit = (1.0 - projection) * identity - np.outer(unit[idx], beta)
+            aberration_partial = (
+                (identity - np.outer(apparent, apparent))
+                @ raw_partial_by_unit
+                @ unit_partial
+                / apparent_norm
+            )
+            scale = ARCSEC_PER_RAD / max(float(use_sigma_arcsec[idx]), 1.0e-300)
+            rows.append(np.asarray(east, dtype=float) @ aberration_partial * scale)
+            rows.append(np.asarray(north, dtype=float) @ aberration_partial * scale)
+        return np.asarray(rows, dtype=float)
+
     def residual_jacobian_for(
         mask: Any,
         max_step_override: float | None = None,
@@ -5321,10 +5908,6 @@ def _fit_pre_cutoff_astrometric_state(
         atol_override: float | None = None,
     ) -> Any:
         mask_arr = np.asarray(mask, dtype=bool)
-        use_los = los[mask_arr]
-        use_observer = observer[mask_arr]
-        use_sigma_arcsec = sigma_arcsec[mask_arr]
-        bases = [tangent_basis(row) for row in use_los]
 
         def jacobian(state: Any) -> Any:
             nonlocal variational_jacobian_status, variational_jacobian_eval_count, variational_jacobian_failure
@@ -5336,48 +5919,21 @@ def _fit_pre_cutoff_astrometric_state(
                 atol_override=atol_override,
             )
             variational_jacobian_eval_count += 1
-            rows: list[Any] = []
-            pos = np.asarray(states[:, :3], dtype=float)
-            vel = np.asarray(states[:, 3:6], dtype=float)
-            emit_pos = pos.copy()
-            light_time_days = np.zeros(len(pos), dtype=float)
-            for _ in range(3):
-                rel_iter = emit_pos - use_observer
-                light_time_days = np.linalg.norm(rel_iter, axis=1) / max(c_au_d, 1.0e-300)
-                emit_pos = pos - vel * light_time_days[:, None]
-            rel = emit_pos - use_observer
-            ranges = np.maximum(np.linalg.norm(rel, axis=1), 1.0e-300)
-            unit = rel / ranges[:, None]
-            identity = np.eye(3, dtype=float)
-            for idx, (east, north) in enumerate(bases):
-                emit_partial = stms[idx, :3, :] - float(light_time_days[idx]) * stms[idx, 3:6, :]
-                unit_partial = (identity - np.outer(unit[idx], unit[idx])) @ emit_partial / float(ranges[idx])
-                scale = ARCSEC_PER_RAD / max(float(use_sigma_arcsec[idx]), 1.0e-300)
-                rows.append(np.asarray(east, dtype=float) @ unit_partial * scale)
-                rows.append(np.asarray(north, dtype=float) @ unit_partial * scale)
-            variational_jacobian_status = "accepted"
+            variational_jacobian_status = "accepted_analytic_force_light_time_aberration"
             variational_jacobian_failure = ""
-            return np.asarray(rows, dtype=float)
+            return apparent_residual_jacobian(states, stms, mask_arr)
 
         return jacobian
 
-    holdout_mask = np.zeros(len(obs_jd), dtype=bool)
-    if int(holdout_observations) > 0 and len(obs_jd) >= int(min_observations) + int(holdout_observations):
-        count = max(2, int(holdout_observations))
-        eligible = np.arange(max(1, len(obs_jd) - 1), dtype=int)
-        indices = sorted(
-            {
-                int(eligible[min(len(eligible) - 1, max(0, round((i + 1) * len(eligible) / (count + 1)) - 1))])
-                for i in range(count)
-            }
-        )
-        holdout_mask[np.asarray(indices, dtype=int)] = True
-    elif len(obs_jd) >= max(12, int(min_observations) + 3):
-        every = max(5, len(obs_jd) // 5)
-        holdout_mask[np.arange(len(obs_jd)) % every == every - 1] = True
-        holdout_mask[-1] = False
-        if int(np.count_nonzero(~holdout_mask)) < int(min_observations) or int(np.count_nonzero(holdout_mask)) < 2:
-            holdout_mask[:] = False
+    requested_holdout = int(holdout_observations)
+    if requested_holdout <= 0 and len(obs_jd) >= max(12, int(min_observations) + 3):
+        requested_holdout = max(2, len(obs_jd) // 8)
+    holdout_mask, holdout_group_diagnostics = _grouped_astrometry_holdout_mask(
+        obs_jd,
+        obs["station"],
+        requested_holdout,
+        int(min_observations),
+    )
     train_mask = ~holdout_mask
 
     def x_scale_for(seed: Any) -> Any:
@@ -5438,7 +5994,7 @@ def _fit_pre_cutoff_astrometric_state(
         coarse_pass_nfev = max(12, min(int(fit_max_nfev), max(24, int(round(float(fit_max_nfev) * 0.55)))))
         final_pass_nfev = max(16, min(int(fit_max_nfev), max(36, int(round(float(fit_max_nfev) * 0.70)))))
     second_pass_nfev = max(12, int(round(final_pass_nfev * 0.5)))
-    exact_pass_nfev = max(8, min(int(fit_max_nfev), 18 if fit_integrator_method == "RK4" else 14))
+    exact_pass_nfev = max(16, min(int(fit_max_nfev), 24 if fit_integrator_method == "RK4" else 32))
     stage_specs = [
         ("short_arc", short_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, short_pass_nfev),
         ("multi_night", multi_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, multi_pass_nfev),
@@ -5606,6 +6162,11 @@ def _fit_pre_cutoff_astrometric_state(
         )
     exact_polish_status = "not-run"
     exact_polish_nfev = 0
+    exact_polish_source = "state_only_variational_batch"
+    baseline_exact_objective = float("nan")
+    candidate_exact_objective = float("nan")
+    baseline_exact_rms_objective = float("nan")
+    candidate_exact_rms_objective = float("nan")
     try:
         exact_residual = residuals_for(
             fit_mask,
@@ -5634,12 +6195,27 @@ def _fit_pre_cutoff_astrometric_state(
             max_nfev=exact_pass_nfev,
             **exact_kwargs,
         )
-        if np.all(np.isfinite(exact_result.x)):
+        exact_polish_nfev = int(exact_result.nfev)
+        baseline_exact_residual = np.asarray(exact_residual(result.x), dtype=float)
+        candidate_exact_residual = np.asarray(exact_residual(exact_result.x), dtype=float)
+        baseline_exact_rms_objective = float(np.mean(baseline_exact_residual * baseline_exact_residual))
+        candidate_exact_rms_objective = float(np.mean(candidate_exact_residual * candidate_exact_residual))
+        baseline_exact_objective = float(np.sum(np.sqrt(1.0 + baseline_exact_residual**2) - 1.0))
+        candidate_exact_objective = float(np.sum(np.sqrt(1.0 + candidate_exact_residual**2) - 1.0))
+        if (
+            bool(exact_result.success)
+            and np.all(np.isfinite(exact_result.x))
+            and math.isfinite(candidate_exact_objective)
+            and candidate_exact_objective <= baseline_exact_objective * (1.0 + 1.0e-8) + 1.0e-12
+        ):
             result = exact_result
             exact_polish_status = "accepted"
-            exact_polish_nfev = int(exact_result.nfev)
-        else:
+        elif not bool(exact_result.success):
+            exact_polish_status = f"rejected-optimizer-status-{int(exact_result.status)}"
+        elif not np.all(np.isfinite(exact_result.x)):
             exact_polish_status = "rejected-non-finite-state"
+        else:
+            exact_polish_status = "rejected-objective-degradation"
     except Exception as exc:
         exact_polish_status = f"failed: {exc}"
         variational_jacobian_failure = str(exc)
@@ -5711,6 +6287,7 @@ def _fit_pre_cutoff_astrometric_state(
         holdout_rms: float,
         all_rms: float,
         source: str,
+        neo_override: Any | None = None,
     ) -> None:
         state_arr = np.asarray(state, dtype=float)
         if state_arr.shape != (6,) or not np.all(np.isfinite(state_arr)):
@@ -5724,7 +6301,10 @@ def _fit_pre_cutoff_astrometric_state(
         cutoff_state = np.full(6, float("nan"), dtype=float)
         if fit_ok and holdout_ok:
             try:
-                cutoff_state = np.asarray(propagate_from_fit_epoch(state_arr, float(cutoff_jd)), dtype=float)
+                cutoff_state = np.asarray(
+                    propagate_from_fit_epoch(state_arr, float(cutoff_jd), neo_override=neo_override),
+                    dtype=float,
+                )
                 cutoff_status = "ok" if cutoff_state.shape == (6,) and np.all(np.isfinite(cutoff_state)) else "non-finite"
             except Exception as exc:
                 cutoff_status = f"failed: {exc}"
@@ -5776,13 +6356,19 @@ def _fit_pre_cutoff_astrometric_state(
         branch_position_spread_km = float(np.max(np.linalg.norm(pos_diff, axis=2)) * AU_KM)
         branch_velocity_spread_m_s = float(np.max(np.linalg.norm(vel_diff, axis=2)) * AU_M / SECONDS_PER_DAY)
         branch_reason = "multiple_pre_cutoff_branches_agree_at_cutoff"
-    else:
+    elif len(branch_cutoff_states) == 1:
         branch_position_spread_km = 0.0
         branch_velocity_spread_m_s = 0.0
         branch_reason = "single_accepted_branch_after_preforecast_gates"
+    else:
+        branch_position_spread_km = float("nan")
+        branch_velocity_spread_m_s = float("nan")
+        branch_reason = "no_admissible_branch_after_preforecast_gates"
     branch_ambiguity_passed = bool(
-        len(branch_cutoff_states) < 2
+        len(branch_cutoff_states) == 1
         or (
+            len(branch_cutoff_states) >= 2
+            and
             math.isfinite(branch_position_spread_km)
             and branch_position_spread_km <= branch_position_spread_limit_km
             and math.isfinite(branch_velocity_spread_m_s)
@@ -5827,6 +6413,8 @@ def _fit_pre_cutoff_astrometric_state(
     force_parameter_uncertainties: dict[str, float] = {}
     force_parameter_trial_metrics: dict[str, Any] = {}
     forecast_force_neo_override: Any | None = None
+    joint_state_covariance: Any | None = None
+    joint_force_fit_success = False
     if include_standard_nongrav and int(np.count_nonzero(fit_mask)) >= 18 and float(obs_jd[-1] - obs_jd[0]) >= 30.0:
         nominal_force = np.asarray(
             [
@@ -5846,17 +6434,25 @@ def _fit_pre_cutoff_astrometric_state(
             trial = nominal_force + np.asarray(params_scaled, dtype=float) * force_scale
             return _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
 
-        def force_trial_residuals(params_scaled: Any) -> Any:
-            trial = nominal_force + np.asarray(params_scaled, dtype=float) * force_scale
-            if not np.all(np.isfinite(trial)) or np.any(np.abs(trial) > force_limit):
+        def force_trial_residuals(joint_parameters: Any) -> Any:
+            nonlocal variational_neo
+            joint = np.asarray(joint_parameters, dtype=float)
+            if joint.shape != (9,) or not np.all(np.isfinite(joint)):
+                return np.full(2 * int(np.count_nonzero(force_fit_mask)), 1.0e8, dtype=float)
+            trial_state = joint[:6]
+            trial = nominal_force + joint[6:9] * force_scale
+            if (
+                np.any(np.abs(trial) > force_limit)
+            ):
                 return np.full(2 * int(np.count_nonzero(force_fit_mask)), 1.0e8, dtype=float)
             trial_neo = _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
+            variational_neo = trial_neo
             pred = predict_unit(
-                fit_state,
+                trial_state,
                 mask=force_fit_mask,
-                max_step_override=polish_fit_step_days,
-                rtol_override=polish_fit_rtol,
-                atol_override=polish_fit_atol,
+                max_step_override=float(max_step_days),
+                rtol_override=float(integrator_rtol),
+                atol_override=float(integrator_atol),
                 neo_override=trial_neo,
             )
             delta = pred - los[force_fit_mask]
@@ -5869,8 +6465,30 @@ def _fit_pre_cutoff_astrometric_state(
                 out.append((float(np.dot(delta[idx], north) * ARCSEC_PER_RAD) - float(use_bias_north[idx])) / float(use_sigma[idx]))
             return np.asarray(out, dtype=float)
 
-        def force_trial_rms(trial_neo: Any, mask: Any) -> float:
-            east_values, north_values = residual_components_arcsec(fit_state, neo_override=trial_neo)
+        def force_trial_jacobian(joint_parameters: Any) -> Any:
+            nonlocal variational_neo, variational_jacobian_status, variational_jacobian_eval_count, variational_jacobian_failure
+            joint = np.asarray(joint_parameters, dtype=float)
+            if joint.shape != (9,) or not np.all(np.isfinite(joint)):
+                return np.zeros((2 * int(np.count_nonzero(force_fit_mask)), 9), dtype=float)
+            trial = nominal_force + joint[6:9] * force_scale
+            if np.any(np.abs(trial) > force_limit):
+                return np.zeros((2 * int(np.count_nonzero(force_fit_mask)), 9), dtype=float)
+            variational_neo = _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
+            states, sensitivities = propagate_to_observations_with_force_sensitivities(
+                joint[:6],
+                force_fit_mask,
+                force_scale,
+                max_step_override=float(max_step_days),
+                rtol_override=float(integrator_rtol),
+                atol_override=float(integrator_atol),
+            )
+            variational_jacobian_eval_count += 1
+            variational_jacobian_status = "accepted_analytic_state_a1_a2_a3_light_time_aberration"
+            variational_jacobian_failure = ""
+            return apparent_residual_jacobian(states, sensitivities, force_fit_mask)
+
+        def force_trial_rms(trial_state: Any, trial_neo: Any, mask: Any) -> float:
+            east_values, north_values = residual_components_arcsec(trial_state, neo_override=trial_neo)
             bias_east_values, bias_north_values = debias_arrays()
             corrected = np.sqrt((east_values - bias_east_values) ** 2 + (north_values - bias_north_values) ** 2)
             mask_arr = np.asarray(mask, dtype=bool)
@@ -5882,17 +6500,23 @@ def _fit_pre_cutoff_astrometric_state(
         try:
             force_fit = least_squares(
                 force_trial_residuals,
-                np.zeros(3, dtype=float),
-                bounds=(-100.0, 100.0),
-                x_scale=np.ones(3, dtype=float),
+                np.concatenate([fit_state, np.zeros(3, dtype=float)]),
+                bounds=(
+                    np.concatenate([state_lower, np.full(3, -100.0, dtype=float)]),
+                    np.concatenate([state_upper, np.full(3, 100.0, dtype=float)]),
+                ),
+                x_scale=np.concatenate([x_scale, np.ones(3, dtype=float)]),
                 loss="soft_l1",
                 f_scale=1.0,
-                max_nfev=10,
+                jac=force_trial_jacobian,
+                max_nfev=max(80, min(max(int(fit_max_nfev) * 2, 80), 160)),
             )
-            force_trial = nominal_force + np.asarray(force_fit.x, dtype=float) * force_scale
-            trial_neo = force_trial_neo(force_fit.x)
-            trial_fit_rms = force_trial_rms(trial_neo, fit_mask)
-            trial_holdout_rms = force_trial_rms(trial_neo, holdout_mask)
+            trial_state = np.asarray(force_fit.x[:6], dtype=float)
+            force_scaled = np.asarray(force_fit.x[6:9], dtype=float)
+            force_trial = nominal_force + force_scaled * force_scale
+            trial_neo = force_trial_neo(force_scaled)
+            trial_fit_rms = force_trial_rms(trial_state, trial_neo, fit_mask)
+            trial_holdout_rms = force_trial_rms(trial_state, trial_neo, holdout_mask)
             fit_improvement_fraction = (
                 max(0.0, float(retained_rms_arcsec) - float(trial_fit_rms)) / max(float(retained_rms_arcsec), 1.0e-300)
                 if math.isfinite(float(retained_rms_arcsec)) and math.isfinite(float(trial_fit_rms))
@@ -5904,15 +6528,24 @@ def _fit_pre_cutoff_astrometric_state(
                 else 0.0
             )
             jac_force = np.asarray(force_fit.jac, dtype=float)
-            if jac_force.ndim == 2 and jac_force.shape[1] == 3:
+            force_jacobian_rank = 0
+            force_jacobian_condition = float("inf")
+            if jac_force.ndim == 2 and jac_force.shape[1] == 9:
                 dof_force = max(int(jac_force.shape[0] - jac_force.shape[1]), 1)
                 residual_var_force = float(2.0 * force_fit.cost / dof_force)
                 cov_scaled = np.linalg.pinv(jac_force.T @ jac_force) * residual_var_force
-                force_unc = np.sqrt(np.maximum(np.diag(cov_scaled), 0.0)) * force_scale
+                force_unc = np.sqrt(np.maximum(np.diag(cov_scaled)[6:9], 0.0)) * force_scale
+                singular_force = np.linalg.svd(jac_force, compute_uv=False)
+                force_jacobian_rank = int(np.linalg.matrix_rank(jac_force))
+                positive_force = singular_force[np.isfinite(singular_force) & (singular_force > 0.0)]
+                if len(positive_force) >= 2:
+                    force_jacobian_condition = float(np.max(positive_force) / np.min(positive_force))
             else:
+                cov_scaled = np.full((9, 9), float("nan"), dtype=float)
                 force_unc = np.full(3, float("nan"), dtype=float)
             plausible = bool(np.all(np.isfinite(force_trial)) and np.all(np.abs(force_trial) <= force_limit))
-            uncertainty_ok = bool(np.all(np.isfinite(force_unc)) and np.all(force_unc <= force_limit))
+            identifiable = bool(force_jacobian_rank == 9 and force_jacobian_condition <= 1.0e12)
+            uncertainty_ok = bool(identifiable and np.all(np.isfinite(force_unc)) and np.all(force_unc <= force_limit))
             improvement_ok = bool(fit_improvement_fraction >= 0.05)
             holdout_ok = bool(
                 not math.isfinite(float(holdout_rms_arcsec))
@@ -5932,6 +6565,15 @@ def _fit_pre_cutoff_astrometric_state(
                 "success": bool(force_fit.success),
                 "status": int(force_fit.status),
                 "nfev": int(force_fit.nfev),
+                "njev": int(force_fit.njev or 0),
+                "optimality": float(force_fit.optimality),
+                "message": str(force_fit.message),
+                "jacobian_model": "analytic_6x9_state_a1_a2_a3_sensitivity_with_light_time_aberration",
+                "jacobian_rank": int(force_jacobian_rank),
+                "jacobian_condition_number": float(force_jacobian_condition),
+                "parameters_identifiable": bool(identifiable),
+                "joint_state_force_dimension": 9,
+                "joint_state_delta_norm": float(np.linalg.norm(trial_state - fit_state)),
             }
             estimated_force_parameters = {
                 "A1": float(force_trial[0]),
@@ -5943,29 +6585,137 @@ def _fit_pre_cutoff_astrometric_state(
                 "A2": float(force_unc[1]),
                 "A3": float(force_unc[2]),
             }
+            adjustment_failures: list[str] = []
             if not bool(force_fit.success):
-                force_parameter_gate_failures.append("force trial optimizer did not converge")
+                adjustment_failures.append("force trial optimizer did not converge")
             if not plausible:
-                force_parameter_gate_failures.append("force parameter outside physical plausibility bound")
+                adjustment_failures.append("force parameter outside physical plausibility bound")
+            if not identifiable:
+                adjustment_failures.append("joint state-force Jacobian is rank-deficient or ill-conditioned")
             if not uncertainty_ok:
-                force_parameter_gate_failures.append("force parameter uncertainty too broad")
-            if not improvement_ok:
-                force_parameter_gate_failures.append("force parameter fit improvement below 5 percent")
+                adjustment_failures.append("force parameter uncertainty is unavailable or too broad")
             if not holdout_ok:
-                force_parameter_gate_failures.append("force parameter worsened held-out astrometry")
-            if force_parameter_gate_failures:
+                adjustment_failures.append("force parameter worsened held-out astrometry")
+            force_parameter_trial_metrics["adjustment_gate_failures"] = adjustment_failures
+            if not improvement_ok:
+                force_parameter_fit_status = "attempted_no_supported_adjustment_fixed_sbdb_retained"
+                force_parameter_gate_status = "not_applicable-fixed_model"
+                force_parameter_trial_metrics["adjustment_decision"] = "rejected_below_5_percent_improvement"
+            elif adjustment_failures:
+                force_parameter_gate_failures.extend(adjustment_failures)
                 force_parameter_fit_status = "attempted_rejected"
                 force_parameter_gate_status = "rejected"
             else:
                 force_parameter_fit_status = "attempted_accepted"
                 force_parameter_gate_status = "accepted"
+                joint_force_fit_success = True
                 forecast_force_neo_override = trial_neo
+                variational_neo = trial_neo
+                fit_state = trial_state
+                exact_polish_status = "accepted"
+                exact_polish_source = "joint_state_a1_a2_a3_variational_batch"
+                exact_polish_nfev = int(force_fit.nfev)
+                joint_state_covariance = np.asarray(cov_scaled[:6, :6], dtype=float)
+                raw_east_arcsec, raw_north_arcsec = residual_components_arcsec(
+                    fit_state,
+                    neo_override=forecast_force_neo_override,
+                )
+                debiased_east_arcsec = raw_east_arcsec - bias_east_arcsec
+                debiased_north_arcsec = raw_north_arcsec - bias_north_arcsec
+                raw_angular_arcsec = np.sqrt(raw_east_arcsec * raw_east_arcsec + raw_north_arcsec * raw_north_arcsec)
+                debiased_angular_arcsec = np.sqrt(
+                    debiased_east_arcsec * debiased_east_arcsec + debiased_north_arcsec * debiased_north_arcsec
+                )
+                angular_arcsec = debiased_angular_arcsec
+                retained_arcsec = angular_arcsec[fit_mask]
+                holdout_arcsec = angular_arcsec[holdout_mask]
+                retained_rms_arcsec = float(np.sqrt(np.mean(retained_arcsec * retained_arcsec)))
+                all_obs_rms_arcsec = float(np.sqrt(np.mean(angular_arcsec * angular_arcsec)))
+                raw_retained_rms_arcsec = float(np.sqrt(np.mean(raw_angular_arcsec[fit_mask] ** 2)))
+                raw_holdout_rms_arcsec = (
+                    float(np.sqrt(np.mean(raw_angular_arcsec[holdout_mask] ** 2)))
+                    if int(np.count_nonzero(holdout_mask)) >= 1
+                    else float("nan")
+                )
+                debiased_retained_rms_arcsec = retained_rms_arcsec
+                debiased_holdout_rms_arcsec = (
+                    float(np.sqrt(np.mean(debiased_angular_arcsec[holdout_mask] ** 2)))
+                    if int(np.count_nonzero(holdout_mask)) >= 1
+                    else float("nan")
+                )
+                all_raw_rms_arcsec = float(np.sqrt(np.mean(raw_angular_arcsec * raw_angular_arcsec)))
+                all_debiased_rms_arcsec = float(np.sqrt(np.mean(debiased_angular_arcsec * debiased_angular_arcsec)))
+                holdout_rms_arcsec = debiased_holdout_rms_arcsec
+                if int(np.count_nonzero(holdout_mask)) >= 2:
+                    normalized_holdout = holdout_arcsec / np.maximum(holdout_sigma_arcsec, 1.0e-300)
+                    holdout_normalized_rms = float(np.sqrt(np.mean(normalized_holdout * normalized_holdout)))
+                    covariance_inflation = max(1.0, holdout_normalized_rms * holdout_normalized_rms)
+                od_fit_gate_passed = math.isfinite(retained_rms_arcsec) and retained_rms_arcsec <= od_gate_rms_limit_arcsec
+                od_holdout_gate_passed = (
+                    int(np.count_nonzero(holdout_mask)) >= 2
+                    and math.isfinite(holdout_rms_arcsec)
+                    and holdout_rms_arcsec <= od_gate_rms_limit_arcsec
+                )
+                add_branch_candidate(
+                    rank=-1,
+                    state=fit_state,
+                    score=float(retained_rms_arcsec + 1.5 * holdout_rms_arcsec),
+                    fit_rms=retained_rms_arcsec,
+                    holdout_rms=holdout_rms_arcsec,
+                    all_rms=all_obs_rms_arcsec,
+                    source="joint_state_a1_a2_a3_fit",
+                    neo_override=forecast_force_neo_override,
+                )
         except Exception as exc:
             force_parameter_fit_status = f"attempted_failed: {exc}"
             force_parameter_gate_status = "rejected"
             force_parameter_gate_failures.append("force parameter trial failed")
     elif include_standard_nongrav:
         force_parameter_fit_status = "skipped-insufficient-arc-for-force-parameter-fit"
+
+    if len(branch_cutoff_states) >= 2:
+        branch_arr = np.asarray(branch_cutoff_states, dtype=float)
+        branch_position_spread_km = float(
+            np.max(np.linalg.norm(branch_arr[:, None, :3] - branch_arr[None, :, :3], axis=2)) * AU_KM
+        )
+        branch_velocity_spread_m_s = float(
+            np.max(np.linalg.norm(branch_arr[:, None, 3:] - branch_arr[None, :, 3:], axis=2))
+            * AU_M
+            / SECONDS_PER_DAY
+        )
+        branch_ambiguity_passed = bool(
+            branch_position_spread_km <= branch_position_spread_limit_km
+            and branch_velocity_spread_m_s <= branch_velocity_spread_limit_m_s
+        )
+        branch_reason = (
+            "multiple_pre_cutoff_branches_agree_at_cutoff"
+            if branch_ambiguity_passed
+            else "competing_pre_cutoff_branches_diverge_at_forecast_cutoff"
+        )
+    elif len(branch_cutoff_states) == 1:
+        branch_position_spread_km = 0.0
+        branch_velocity_spread_m_s = 0.0
+        branch_ambiguity_passed = True
+        branch_reason = "single_accepted_branch_after_preforecast_gates"
+    else:
+        branch_position_spread_km = float("nan")
+        branch_velocity_spread_m_s = float("nan")
+        branch_ambiguity_passed = False
+        branch_reason = "no_admissible_branch_after_preforecast_gates"
+    branch_ambiguity_status = "accepted" if branch_ambiguity_passed else "rejected"
+
+    preforecast_gate_failures = []
+    if not selection_gate_passed:
+        preforecast_gate_failures.append("astrometry selection diversity")
+    if not od_fit_gate_passed:
+        preforecast_gate_failures.append("fit RMS")
+    if not od_holdout_gate_passed:
+        preforecast_gate_failures.append("holdout RMS")
+    if not branch_ambiguity_passed:
+        preforecast_gate_failures.append("range-branch ambiguity")
+    od_preforecast_gate_passed = not preforecast_gate_failures
+    od_preforecast_gate_status = "accepted" if od_preforecast_gate_passed else "rejected"
+
     condition = float("nan")
     covariance_diag = [float("nan")] * 6
     covariance_matrix: list[list[float]] = [[float("nan")] * 6 for _ in range(6)]
@@ -5982,7 +6732,11 @@ def _fit_pre_cutoff_astrometric_state(
         jac = np.asarray(result.jac, dtype=float)
         dof = max(int(jac.shape[0] - jac.shape[1]), 1)
         residual_var = float(2.0 * result.cost / dof)
-        covariance = np.linalg.pinv(jac.T @ jac) * residual_var * float(covariance_inflation)
+        covariance = (
+            np.asarray(joint_state_covariance, dtype=float) * float(covariance_inflation)
+            if joint_state_covariance is not None
+            else np.linalg.pinv(jac.T @ jac) * residual_var * float(covariance_inflation)
+        )
         fit_covariance_diag = [float(value) for value in np.diag(covariance)]
         fit_covariance_matrix = [[float(value) for value in row] for row in covariance]
     except Exception:
@@ -6088,6 +6842,43 @@ def _fit_pre_cutoff_astrometric_state(
         and float(np.max(light_time_days)) > 0.0
         else "rejected"
     )
+    ephemeris_manifest: dict[str, Any] = {}
+    ephemeris_consistency_failures: list[str] = []
+    for body_name, body in sorted(perturbers.items()):
+        body_jd = np.asarray(body.get("jd_tdb", []), dtype=float)
+        body_positions = np.asarray(body.get("positions_au", []), dtype=float)
+        body_velocities = np.asarray(body.get("velocities_au_d", []), dtype=float)
+        source = str(body.get("source", "")).strip()
+        valid = bool(
+            source
+            and len(body_jd) >= 2
+            and body_positions.shape == (len(body_jd), 3)
+            and body_velocities.shape == (len(body_jd), 3)
+            and np.all(np.isfinite(body_jd))
+            and np.all(np.isfinite(body_positions))
+            and np.all(np.isfinite(body_velocities))
+            and np.all(np.diff(body_jd) > 0.0)
+        )
+        if not valid:
+            ephemeris_consistency_failures.append(str(body_name))
+        digest = hashlib.sha256()
+        if valid:
+            digest.update(np.ascontiguousarray(body_jd, dtype=np.float64).tobytes())
+            digest.update(np.ascontiguousarray(body_positions, dtype=np.float64).tobytes())
+            digest.update(np.ascontiguousarray(body_velocities, dtype=np.float64).tobytes())
+        ephemeris_manifest[str(body_name)] = {
+            "command": str(body.get("command", "")),
+            "source": source,
+            "source_version": str(body.get("source_version", "")),
+            "sample_count": int(len(body_jd)),
+            "jd_min": float(np.min(body_jd)) if len(body_jd) else float("nan"),
+            "jd_max": float(np.max(body_jd)) if len(body_jd) else float("nan"),
+            "sha256": digest.hexdigest() if valid else "",
+            "valid": valid,
+        }
+    ephemeris_consistency_status = (
+        "accepted" if ephemeris_manifest and not ephemeris_consistency_failures else "rejected"
+    )
     rejected_indices = [int(index) for index in np.flatnonzero(train_mask & ~fit_mask)]
     heldout_indices = [int(index) for index in np.flatnonzero(holdout_mask)]
     station_count = int(len({str(value) for value in obs["station"] if str(value)}))
@@ -6137,17 +6928,22 @@ def _fit_pre_cutoff_astrometric_state(
         "tier_c_plus_radar_status": "not_configured_no_radar_range_doppler_input",
         "tier_c_plus_radar_trust_claim": "not evaluated; optical-only Tier C remains separate from radar-assisted Tier C+",
         "astrometry_fit_solver": (
-            "staged_variational_equation_batch_least_squares_with_stm_line_of_sight_partials"
-            if variational_jacobian_status == "accepted"
+            "staged_variational_equation_batch_least_squares_with_analytic_force_light_time_aberration_partials"
+            if variational_jacobian_status.startswith("accepted_analytic")
             else "staged_scipy_least_squares_differential_correction_with_exact_forecast_model_polish"
         ),
         "astrometry_fit_variational_equations_status": variational_jacobian_status,
         "astrometry_fit_variational_equations_failure": variational_jacobian_failure,
         "astrometry_fit_variational_jacobian_eval_count": int(variational_jacobian_eval_count),
-        "astrometry_fit_jacobian_model": "stm_propagated_state_partials_plus_analytic_topocentric_ra_dec_tangent_plane_partials",
+        "astrometry_fit_jacobian_model": "analytic_nbody_gr_nongrav_stm_plus_iterated_light_time_and_aberration_partials",
         "astrometry_fit_acceleration_strategy": "coarse_short_arc_to_exact_forecast_model_polish",
         "astrometry_fit_exact_polish_status": exact_polish_status,
+        "astrometry_fit_exact_polish_source": exact_polish_source,
         "astrometry_fit_exact_polish_nfev": int(exact_polish_nfev),
+        "astrometry_fit_exact_polish_baseline_robust_objective": float(baseline_exact_objective),
+        "astrometry_fit_exact_polish_candidate_robust_objective": float(candidate_exact_objective),
+        "astrometry_fit_exact_polish_baseline_mean_square": float(baseline_exact_rms_objective),
+        "astrometry_fit_exact_polish_candidate_mean_square": float(candidate_exact_rms_objective),
         "astrometry_fit_exact_polish_max_step_days": float(max_step_days),
         "astrometry_fit_exact_polish_rtol": float(integrator_rtol),
         "astrometry_fit_exact_polish_atol": float(integrator_atol),
@@ -6175,7 +6971,9 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_aberration_model": "first_order_observer_velocity_transverse_aberration",
         "astrometry_observer_geometry_source": "precomputed_topocentric_observer_vectors_from_astrometry_csv",
         "astrometry_observer_geometry_models": geometry_models,
-        "astrometry_ephemeris_consistency_status": "recorded_horizons_perturber_provenance_required",
+        "astrometry_ephemeris_consistency_status": ephemeris_consistency_status,
+        "astrometry_ephemeris_consistency_failures": ephemeris_consistency_failures,
+        "astrometry_ephemeris_manifest": ephemeris_manifest,
         "astrometry_ephemeris_consistency_controls": {
             "frame": frame,
             "perturber_names": sorted(str(name) for name in perturbers),
@@ -6232,11 +7030,12 @@ def _fit_pre_cutoff_astrometric_state(
         },
         "astrometry_residual_table_rows": residual_rows,
         "astrometry_outlier_rejection_limit_arcsec": float(rejection_limit),
-        "astrometry_fit_success": bool(result.success),
+        "astrometry_fit_success": bool(result.success or joint_force_fit_success),
         "astrometry_fit_status": int(result.status),
         "astrometry_fit_message": str(result.message),
         "astrometry_fit_cost": float(result.cost),
         "astrometry_fit_nfev": int(result.nfev),
+        "astrometry_joint_state_force_fit_success": bool(joint_force_fit_success),
         "astrometry_fit_coarse_step_days": float(coarse_fit_step_days),
         "astrometry_fit_integrator_method": str(fit_integrator_method),
         "astrometry_forecast_integrator_method": str(integrator_method),
@@ -6285,14 +7084,12 @@ def _fit_pre_cutoff_astrometric_state(
         },
     }
     diagnostics.update(selection_diagnostics)
+    diagnostics.update(holdout_group_diagnostics)
     diagnostics.update(seed_diagnostics)
-    acceptable_nonconverged = (
-        int(result.status) == 0
-        and math.isfinite(float(diagnostics["astrometry_fit_rms_arcsec"]))
-        and float(diagnostics["astrometry_fit_rms_arcsec"]) <= 5.0
+    diagnostics["astrometry_fit_accepted_despite_status"] = False
+    diagnostics["astrometry_fit_failure_reason"] = (
+        "" if bool(diagnostics["astrometry_fit_success"]) else str(result.message)
     )
-    diagnostics["astrometry_fit_accepted_despite_status"] = bool(acceptable_nonconverged)
-    diagnostics["astrometry_fit_failure_reason"] = "" if bool(result.success) or acceptable_nonconverged else str(result.message)
     return cutoff_state, diagnostics
 
 
@@ -6486,10 +7283,7 @@ def run_synthetic_od_recovery_truth_test(
         "station_count": int(station_count),
         "diagnostics": diagnostics,
     }
-    (output_dir / "synthetic_od_recovery_report.json").write_text(
-        json.dumps(summary, default=_json_default, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    write_json_artifact(output_dir / "synthetic_od_recovery_report.json", summary)
     _write_tier_c_astrometry_residuals(output_dir, diagnostics)
     return summary
 
@@ -6527,18 +7321,21 @@ def _fetch_planetary_perturbers(
             positions = np.asarray(earth_helio_au, dtype=float)
             states = np.column_stack([positions, np.gradient(positions, jd, axis=0)])
             source = "derived from paired Horizons asteroid vectors: helio-target minus geo-target"
+            source_version = "derived"
         else:
             center = "500@0" if frame == "barycentric" else "500@10"
             vectors = fetch_body(str(spec["command"]), center)
             states = _interp_state_on_grid(vectors, jd)
             positions = states[:, :3]
             source = vectors.source.url
+            source_version = vectors.source.version or "unknown"
         out[body] = {
             "jd_tdb": jd.copy(),
             "mu_au3_d2": float(spec["gm_m3_s2"]) * (SECONDS_PER_DAY * SECONDS_PER_DAY) / (AU_M**3),
             "positions_au": positions,
             "velocities_au_d": states[:, 3:6],
             "source": source,
+            "source_version": source_version,
             "command": str(spec["command"]),
         }
     return out
@@ -6644,7 +7441,9 @@ def _integrate_cascade_dynamics(
             cascade_r = r
             cascade_v = v
 
-        for body_runtime in perturber_runtime.values():
+        for body_name, body_runtime in perturber_runtime.items():
+            if frame == "heliocentric" and body_name == "sun":
+                continue
             r_body = body_runtime["position"](t_jd)
             rel = r_body - r
             rel_norm = max(float(np.linalg.norm(rel)), 1e-300)
@@ -7874,159 +8673,93 @@ def run_dynamical_propagation(
     else:
         cad_error = None
 
+    tier_c_covariance_paths: list[str] = []
     if effective_tier == "C":
-        forecast_rmse_limit_km = 500_000.0
-        cad_anchor_rmse_limit_km = 25_000.0
-        nearest_cad_error_limit_km = 5_000.0
-        sensitivity_rmse_limit = 0.15
-        sensitivity_cad_limit = 0.10
-
-        preforecast_passed = bool(dyn_diag.get("astrometry_preforecast_gate_passed") is True)
-        branch_status = str(dyn_diag.get("astrometry_branch_ambiguity_status", ""))
-        force_gate_status = str(dyn_diag.get("astrometry_force_parameter_gate_status", ""))
-        force_parameter_gate_passed = force_gate_status in {"accepted", "not_applicable-fixed_model"}
-        forecast_rmse_passed = bool(math.isfinite(rmse_km) and rmse_km <= forecast_rmse_limit_km)
-        cad_anchor_rmse = dyn_diag.get("cad_anchor_integrated_rmse_km")
-        cad_anchor_gate_passed = (
-            True
-            if not scored_anchor_rows
-            else bool(
-                cad_anchor_rmse is not None
-                and math.isfinite(float(cad_anchor_rmse))
-                and float(cad_anchor_rmse) <= cad_anchor_rmse_limit_km
-            )
+        tier_c_covariance_paths = _write_od_covariance_forecast(
+            output_dir,
+            dynamics_neo,
+            hypothesis,
+            jd,
+            initial_state,
+            dyn_diag.get("astrometry_state_covariance_matrix"),
+            earth_for_distance,
+            integrated_dist_au,
+            meta,
+            perturbers,
+            frame,
+            weights,
+            integrator_max_step_days,
+            phase_warp_gain,
+            cascade_accel_au_d2,
+            integrator_method,
+            integrator_rtol,
+            integrator_atol,
+            include_relativity,
+            include_standard_nongrav,
+            anchor_rows,
+            uncertainty_samples,
+            dyn_diag,
         )
-        nearest_cad_gate_passed = (
-            True
-            if cad_error is None
-            else bool(math.isfinite(float(cad_error)) and abs(float(cad_error)) <= nearest_cad_error_limit_km)
+        trust_metrics = dict(dyn_diag)
+        trust_metrics.update(
+            {
+                "validation_rmse_km": float(rmse_km),
+                "cad_anchor_required": True,
+                "cad_anchor_rmse_km": dyn_diag.get("cad_anchor_integrated_rmse_km"),
+                "nearest_cad_error_km": cad_error,
+            }
         )
-        sensitivity_rmse = dyn_diag.get("sensitivity_rmse_relative_drift")
-        sensitivity_cad = dyn_diag.get("sensitivity_cad_anchor_rmse_relative_drift")
-        sensitivity_rmse_passed = bool(
-            sensitivity_rmse is not None and math.isfinite(float(sensitivity_rmse)) and float(sensitivity_rmse) <= sensitivity_rmse_limit
-        )
-        sensitivity_cad_passed = (
-            True
-            if not scored_anchor_rows
-            else bool(sensitivity_cad is not None and math.isfinite(float(sensitivity_cad)) and float(sensitivity_cad) <= sensitivity_cad_limit)
-        )
-
-        dyn_diag["tier_c_forecast_rmse_limit_km"] = float(forecast_rmse_limit_km)
-        dyn_diag["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_passed else "rejected"
-        dyn_diag["tier_c_forecast_rmse_error_ratio"] = (
-            float(rmse_km / forecast_rmse_limit_km)
-            if math.isfinite(float(rmse_km)) and forecast_rmse_limit_km > 0.0
-            else float("nan")
-        )
-        dyn_diag["tier_c_cad_anchor_rmse_limit_km"] = float(cad_anchor_rmse_limit_km)
-        dyn_diag["tier_c_cad_anchor_rmse_error_ratio"] = (
-            float(float(cad_anchor_rmse) / cad_anchor_rmse_limit_km)
-            if cad_anchor_rmse is not None and math.isfinite(float(cad_anchor_rmse)) and cad_anchor_rmse_limit_km > 0.0
-            else float("nan")
-        )
-        dyn_diag["tier_c_cad_anchor_gate_status"] = (
-            "not_applicable_no_scored_cad_anchors"
-            if not scored_anchor_rows
-            else "accepted"
-            if cad_anchor_gate_passed
-            else "rejected"
-        )
-        dyn_diag["tier_c_nearest_cad_error_limit_km"] = float(nearest_cad_error_limit_km)
-        dyn_diag["tier_c_nearest_cad_error_ratio"] = (
-            float(abs(float(cad_error)) / nearest_cad_error_limit_km)
-            if cad_error is not None and math.isfinite(float(cad_error)) and nearest_cad_error_limit_km > 0.0
-            else float("nan")
-        )
-        dyn_diag["tier_c_nearest_cad_gate_status"] = (
-            "not_applicable_no_scored_cad_anchors"
-            if cad_error is None
-            else "accepted"
-            if nearest_cad_gate_passed
-            else "rejected"
-        )
-        dyn_diag["tier_c_sensitivity_rmse_gate_status"] = "accepted" if sensitivity_rmse_passed else "missing-or-rejected"
-        dyn_diag["tier_c_sensitivity_cad_anchor_gate_status"] = (
-            "not_applicable_no_scored_cad_anchors"
-            if not scored_anchor_rows
-            else "accepted"
-            if sensitivity_cad_passed
-            else "missing-or-rejected"
-        )
-        gate_failures = []
-        if not preforecast_passed:
-            gate_failures.append("astrometry preforecast")
-        if branch_status == "rejected":
-            gate_failures.append("range-branch ambiguity")
-        if not force_parameter_gate_passed:
-            gate_failures.append("force-model drift")
-        if not forecast_rmse_passed:
-            gate_failures.append("global forecast RMSE")
-        if not cad_anchor_gate_passed:
-            gate_failures.append("CAD-anchor RMSE")
-        if not nearest_cad_gate_passed:
-            gate_failures.append("nearest-CAD error")
-        if not sensitivity_rmse_passed:
-            gate_failures.append("sensitivity RMSE drift")
-        if not sensitivity_cad_passed:
-            gate_failures.append("sensitivity CAD-anchor drift")
-        dyn_diag["tier_c_forecast_gate_failures"] = gate_failures
+        trust_result = evaluate_tier_c_trust(trust_metrics)
+        trust_statuses = trust_result["gate_statuses"]
+        dyn_diag["tier_c_trust_contract_version"] = "shared-v1"
+        dyn_diag["tier_c_trust_gate_statuses"] = trust_statuses
+        dyn_diag["tier_c_forecast_gate_failures"] = trust_result["gate_failures"]
+        dyn_diag["tier_c_forecast_trust_status"] = trust_result["trust_status"]
+        dyn_diag["trust_claim"] = trust_result["trust_claim"]
+        dyn_diag["tier_c_forecast_rmse_limit_km"] = 500_000.0
+        dyn_diag["tier_c_forecast_rmse_gate_status"] = "accepted" if trust_statuses["global_forecast_rmse"] else "rejected"
+        dyn_diag["tier_c_cad_anchor_rmse_limit_km"] = 25_000.0
+        dyn_diag["tier_c_cad_anchor_gate_status"] = "accepted" if trust_statuses["cad_anchor_rmse"] else "rejected"
+        dyn_diag["tier_c_nearest_cad_error_limit_km"] = 5_000.0
+        dyn_diag["tier_c_nearest_cad_gate_status"] = "accepted" if trust_statuses["nearest_cad_error"] else "rejected"
+        dyn_diag["tier_c_sensitivity_rmse_gate_status"] = "accepted" if trust_statuses["sensitivity_rmse_drift"] else "missing-or-rejected"
+        dyn_diag["tier_c_sensitivity_cad_anchor_gate_status"] = "accepted" if trust_statuses["sensitivity_cad_drift"] else "missing-or-rejected"
+        dyn_diag["tier_c_branch_ambiguity_gate_status"] = "accepted" if trust_statuses["branch_ambiguity"] else "rejected"
         dyn_diag["tier_c_forecast_failure_decomposition"] = {
-            "od_residual_failure": bool(not preforecast_passed),
-            "branch_ambiguity": bool(branch_status == "rejected"),
-            "force_model_drift": bool(not force_parameter_gate_passed),
-            "close_approach_sensitivity": bool(not sensitivity_rmse_passed or not sensitivity_cad_passed),
-            "cad_anchor_mismatch": bool(not cad_anchor_gate_passed or not nearest_cad_gate_passed),
-            "global_forecast_rmse_failure": bool(not forecast_rmse_passed),
+            "od_residual_failure": not trust_statuses["astrometry_preforecast"],
+            "solver_or_measurement_model_failure": not (
+                trust_statuses["optimizer_convergence"]
+                and trust_statuses["exact_forecast_polish"]
+                and trust_statuses["variational_jacobian"]
+            ),
+            "branch_ambiguity": not trust_statuses["branch_ambiguity"],
+            "force_model_drift": not trust_statuses["force_parameter_model"],
+            "geometry_or_ephemeris_failure": not (
+                trust_statuses["observer_geometry"] and trust_statuses["ephemeris_provenance"]
+            ),
+            "covariance_failure": not (
+                trust_statuses["covariance_calibration"]
+                and trust_statuses["stm_covariance_transition"]
+                and trust_statuses["od_covariance_forecast"]
+            ),
+            "close_approach_sensitivity": not (
+                trust_statuses["sensitivity_rmse_drift"] and trust_statuses["sensitivity_cad_drift"]
+            ),
+            "cad_anchor_mismatch": not (
+                trust_statuses["cad_anchor_available"]
+                and trust_statuses["cad_anchor_rmse"]
+                and trust_statuses["nearest_cad_error"]
+            ),
+            "global_forecast_rmse_failure": not trust_statuses["global_forecast_rmse"],
         }
-        all_trust_gates_passed = not gate_failures
-        dyn_diag["tier_c_forecast_trust_status"] = "accepted" if all_trust_gates_passed else "rejected-forecast-gates"
-        if all_trust_gates_passed:
-            dyn_diag["tier_c_forecast_failure_mode"] = "none"
-        elif branch_status == "rejected":
-            dyn_diag["tier_c_forecast_failure_mode"] = "pre_cutoff_range_branch_ambiguity"
-        elif preforecast_passed and not forecast_rmse_passed:
-            dyn_diag["tier_c_forecast_failure_mode"] = "post_cutoff_divergence_after_accepted_astrometry"
-        elif not preforecast_passed:
-            dyn_diag["tier_c_forecast_failure_mode"] = "preforecast_astrometry_gate_rejected"
-        else:
-            dyn_diag["tier_c_forecast_failure_mode"] = "external_validation_gate_rejected"
-        if all_trust_gates_passed:
-            trust_claim = "independent-style forecast after astrometry, forecast, CAD, and sensitivity gates"
-        else:
-            trust_claim = "not forecast evidence; Tier C gate rejected: " + ", ".join(gate_failures)
-        dyn_diag["trust_claim"] = trust_claim
+        dyn_diag["tier_c_forecast_failure_mode"] = (
+            "none" if trust_result["accepted"] else str(trust_result["gate_failures"][0])
+        )
 
     table_paths = _write_dynamics_tables(output_dir, meta, integrated_state, integrated_dist_au, residual_km, anchor_rows)
     if effective_tier == "C":
         table_paths.extend(_write_tier_c_astrometry_residuals(output_dir, dyn_diag))
-        table_paths.extend(
-            _write_od_covariance_forecast(
-                output_dir,
-                dynamics_neo,
-                hypothesis,
-                jd,
-                initial_state,
-                dyn_diag.get("astrometry_state_covariance_matrix"),
-                earth_for_distance,
-                integrated_dist_au,
-                meta,
-                perturbers,
-                frame,
-                weights,
-                integrator_max_step_days,
-                phase_warp_gain,
-                cascade_accel_au_d2,
-                integrator_method,
-                integrator_rtol,
-                integrator_atol,
-                include_relativity,
-                include_standard_nongrav,
-                anchor_rows,
-                uncertainty_samples,
-                dyn_diag,
-            )
-        )
+        table_paths.extend(tier_c_covariance_paths)
     uncertainty_table_paths, uncertainty_figures, uncertainty_publication_assets = _write_uncertainty_propagation(
         output_dir,
         neo,
@@ -10211,6 +10944,38 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f"{type(obj)!r} is not JSON serializable")
 
 
+def _json_sanitize(obj: Any) -> Any:
+    """Convert generated artifacts to strict-JSON-safe primitive values."""
+    if hasattr(obj, "__dataclass_fields__"):
+        return _json_sanitize(asdict(obj))
+    if isinstance(obj, dict):
+        return {str(key): _json_sanitize(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_sanitize(value) for value in obj]
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    item = getattr(obj, "item", None)
+    if callable(item):
+        try:
+            return _json_sanitize(item())
+        except (TypeError, ValueError):
+            pass
+    return obj
+
+
+def write_json_artifact(path: Path, payload: Any) -> None:
+    """Write and immediately validate a strict generated JSON artifact."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(_json_sanitize(payload), indent=2, sort_keys=True, allow_nan=False),
+        encoding="utf-8",
+    )
+    validate_json_artifact(path)
+
+
 def print_report(report: AnalysisReport) -> None:
     obj = report.object
     elems = obj.elements
@@ -10505,7 +11270,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_path:
         json_path = Path(args.json_path).expanduser()
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(report, default=_json_default, indent=2, sort_keys=True), encoding="utf-8")
+        try:
+            write_json_artifact(json_path, report)
+        except SchemaValidationError as exc:
+            print(f"ERROR: output schema validation failed: {exc}", file=sys.stderr)
+            return 3
 
     try:
         validate_output_artifacts(report, json_path)

@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+import asteroid_neo as neo
+
 try:
     from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
     from PySide6.QtGui import QAction, QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient
@@ -162,9 +164,12 @@ def load_run(bundle: Path) -> RunData:
     report_path = bundle / "report.json"
     if not report_path.exists():
         raise FileNotFoundError(f"Missing required file: {report_path}")
+    neo.validate_report_file(report_path)
     report = json.loads(report_path.read_text(encoding="utf-8"))
 
-    rows = _load_csv_rows(bundle / "table_dynamical_integrator_timeseries.csv")
+    timeseries_path = bundle / "table_dynamical_integrator_timeseries.csv"
+    neo.validate_csv_table(timeseries_path)
+    rows = _load_csv_rows(timeseries_path)
     if len(rows) < 2:
         raise ValueError("Timeseries needs at least two samples for animation")
 
@@ -201,6 +206,7 @@ def load_run(bundle: Path) -> RunData:
     anchors: list[Anchor] = []
     anchor_path = bundle / "table_dynamical_integrator_anchor_validation.csv"
     if anchor_path.exists():
+        neo.validate_csv_table(anchor_path)
         for row in _load_csv_rows(anchor_path):
             anchor_jd = _to_float(row.get("cad_jd_tdb"))
             nearest_index = int(np.argmin(np.abs(jd - anchor_jd))) if math.isfinite(anchor_jd) else 0

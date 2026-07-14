@@ -17,6 +17,11 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tier_c_trust import TierCTrustThresholds, evaluate_tier_c_trust  # noqa: E402
+import asteroid_neo as neo  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -483,7 +488,7 @@ def build_manifest(
 
 def write_manifest(output_root: Path, rows: list[dict[str, Any]]) -> None:
     output_root.mkdir(parents=True, exist_ok=True)
-    (output_root / "benchmark_manifest.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    neo.write_json_artifact(output_root / "benchmark_manifest.json", rows)
     with (output_root / "benchmark_manifest.csv").open("w", newline="", encoding="utf-8") as fh:
         fieldnames = [
             "target_label",
@@ -579,7 +584,7 @@ def write_runtime_failure_report(
             "caveats": ["This is a benchmark failure sentinel, not a scientific propagation result."],
         },
     }
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    neo.write_json_artifact(report_path, report)
     return report_path
 
 
@@ -642,10 +647,14 @@ def _report_row(bundle: Path) -> dict[str, Any]:
         "astrometry_station_count": _int_or_zero(diagnostics.get("astrometry_station_count", 0)),
         "astrometry_fit_initial_guess_source": str(diagnostics.get("astrometry_fit_initial_guess_source", "")),
         "astrometry_fit_force_model": str(diagnostics.get("astrometry_fit_force_model", "")),
+        "astrometry_fit_success": diagnostics.get("astrometry_fit_success") is True,
         "astrometry_fit_exact_polish_status": str(diagnostics.get("astrometry_fit_exact_polish_status", "")),
+        "astrometry_fit_variational_equations_status": str(diagnostics.get("astrometry_fit_variational_equations_status", "")),
         "astrometry_fit_integrator_consistency_status": str(diagnostics.get("astrometry_fit_integrator_consistency_status", "")),
         "astrometry_uses_horizons_seed": str(diagnostics.get("astrometry_uses_horizons_seed", "")),
         "astrometry_observer_geometry_models": geometry_models_text,
+        "astrometry_geometry_validation_status": str(diagnostics.get("astrometry_geometry_validation_status", "")),
+        "astrometry_holdout_strategy": str(diagnostics.get("astrometry_holdout_strategy", "")),
         "astrometry_covariance_calibration_status": str(diagnostics.get("astrometry_covariance_calibration_status", "")),
         "astrometry_covariance_inflation_factor": _float_or_nan(diagnostics.get("astrometry_covariance_inflation_factor")),
         "astrometry_arc_days": _float_or_nan(diagnostics.get("astrometry_arc_days")),
@@ -1271,97 +1280,49 @@ def _annotate_sensitivity_metrics(rows: list[dict[str, Any]], thresholds: Benchm
 
 def _annotate_derived_tier_c_gates(rows: list[dict[str, Any]], thresholds: BenchmarkThresholds) -> list[dict[str, Any]]:
     annotated = [dict(row) for row in rows]
+    shared_thresholds = TierCTrustThresholds(
+        validation_rmse_km_max=thresholds.independent_holdout_validation_rmse_km_max,
+        nearest_cad_error_km_max=thresholds.independent_holdout_nearest_cad_error_km_max,
+        cad_anchor_rmse_km_max=thresholds.independent_holdout_cad_anchor_rmse_km_max,
+        min_validation_samples=thresholds.independent_holdout_min_validation_samples,
+        min_forecast_lead_days=thresholds.independent_holdout_min_lead_days,
+        min_astrometry_observations=thresholds.tier_c_min_astrometry_observations,
+        min_astrometry_arc_days=thresholds.tier_c_min_astrometry_arc_days,
+        min_astrometry_stations=thresholds.tier_c_min_astrometry_stations,
+        astrometry_fit_rms_arcsec_max=thresholds.tier_c_astrometry_fit_rms_arcsec_max,
+        min_holdout_observations=thresholds.tier_c_min_holdout_observations,
+        branch_position_spread_km_max=thresholds.tier_c_branch_position_spread_km_max,
+        branch_velocity_spread_m_s_max=thresholds.tier_c_branch_velocity_spread_m_s_max,
+        od_covariance_width90_km_max=thresholds.tier_c_od_covariance_width90_km_max,
+        sensitivity_rmse_relative_drift_max=thresholds.sensitivity_rmse_relative_drift_max,
+        sensitivity_cad_anchor_rmse_relative_drift_max=thresholds.sensitivity_cad_anchor_rmse_relative_drift_max,
+        min_sensitivity_sweeps=2 if thresholds.tier_c_require_sensitivity_drift else 0,
+        required_observer_geometry_model=thresholds.tier_c_required_observer_geometry_model,
+    )
     for row in annotated:
         if str(row.get("forecast_tier", "")) != "C":
             continue
-        rmse = float(row.get("validation_rmse_km", float("nan")))
-        forecast_rmse_ok = _finite(rmse) and rmse <= thresholds.independent_holdout_validation_rmse_km_max
-        if not str(row.get("tier_c_forecast_rmse_gate_status", "")).strip():
-            row["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_ok else "rejected"
-
-        cad_required = bool(row.get("cad_anchor_required", False)) and bool(thresholds.tier_c_require_cad_anchor)
-        cad_rmse = float(row.get("cad_anchor_rmse_km", float("nan")))
-        cad_anchor_ok = (not cad_required) or (_finite(cad_rmse) and cad_rmse <= thresholds.independent_holdout_cad_anchor_rmse_km_max)
-        nearest_cad = abs(float(row.get("nearest_cad_error_km", float("nan"))))
-        nearest_cad_ok = (not cad_required) or (_finite(nearest_cad) and nearest_cad <= thresholds.independent_holdout_nearest_cad_error_km_max)
-        sensitivity_rmse = float(row.get("sensitivity_rmse_relative_drift", float("nan")))
-        sensitivity_cad = float(row.get("sensitivity_cad_anchor_rmse_relative_drift", float("nan")))
-        sensitivity_count_ok = (not thresholds.tier_c_require_sensitivity_drift) or int(row.get("sensitivity_sweep_count", 0) or 0) >= 2
-        sensitivity_rmse_ok = (
-            not thresholds.tier_c_require_sensitivity_drift
-            or (_finite(sensitivity_rmse) and sensitivity_rmse <= thresholds.sensitivity_rmse_relative_drift_max)
+        metrics = dict(row)
+        metrics["cad_anchor_required"] = bool(row.get("cad_anchor_required", False)) and bool(
+            thresholds.tier_c_require_cad_anchor
         )
-        sensitivity_cad_ok = (
-            not thresholds.tier_c_require_sensitivity_drift
-            or ((not cad_required and not _finite(cad_rmse)) or (_finite(sensitivity_cad) and sensitivity_cad <= thresholds.sensitivity_cad_anchor_rmse_relative_drift_max))
-        )
-        preforecast_ok = str(row.get("astrometry_preforecast_gate_status", "")) == thresholds.tier_c_required_preforecast_gate_status
-        branch_status_ok = str(row.get("astrometry_branch_ambiguity_status", "")) == thresholds.tier_c_required_branch_ambiguity_status
-        branch_position = float(row.get("astrometry_branch_cutoff_position_spread_km", float("nan")))
-        branch_velocity = float(row.get("astrometry_branch_cutoff_velocity_spread_m_s", float("nan")))
-        branch_position_ok = _finite(branch_position) and branch_position <= thresholds.tier_c_branch_position_spread_km_max
-        branch_velocity_ok = _finite(branch_velocity) and branch_velocity <= thresholds.tier_c_branch_velocity_spread_m_s_max
-        force_status = str(row.get("astrometry_force_parameter_gate_status", ""))
-        force_ok = force_status in {"accepted", "not_applicable-fixed_model"}
-        covariance_transition_ok = str(row.get("astrometry_state_covariance_transition_status", "")).startswith(
-            "stm_variational_state_transition_to_cutoff"
-        )
-        trust_ok = bool(
-            preforecast_ok
-            and branch_status_ok
-            and branch_position_ok
-            and branch_velocity_ok
-            and force_ok
-            and covariance_transition_ok
-            and forecast_rmse_ok
-            and cad_anchor_ok
-            and nearest_cad_ok
-            and sensitivity_count_ok
-            and sensitivity_rmse_ok
-            and sensitivity_cad_ok
-        )
-        row["tier_c_forecast_rmse_gate_status"] = "accepted" if forecast_rmse_ok else "rejected"
-        row["tier_c_branch_ambiguity_gate_status"] = "accepted" if branch_status_ok and branch_position_ok and branch_velocity_ok else "rejected"
-        if cad_required:
-            row["tier_c_cad_anchor_gate_status"] = "accepted" if cad_anchor_ok else "rejected"
-            row["tier_c_nearest_cad_gate_status"] = "accepted" if nearest_cad_ok else "rejected"
-        else:
-            row["tier_c_cad_anchor_gate_status"] = "not_applicable_no_scored_cad_anchors"
-            row["tier_c_nearest_cad_gate_status"] = "not_applicable_no_scored_cad_anchors"
-        row["tier_c_sensitivity_rmse_gate_status"] = "accepted" if sensitivity_rmse_ok and sensitivity_count_ok else "missing-or-rejected"
-        row["tier_c_sensitivity_cad_anchor_gate_status"] = (
-            "accepted"
-            if sensitivity_cad_ok and sensitivity_count_ok
-            else "not_applicable_no_scored_cad_anchors"
-            if not cad_required
-            else "missing-or-rejected"
-        )
-        gate_failures: list[str] = []
-        if not preforecast_ok:
-            gate_failures.append("astrometry preforecast")
-        if not branch_status_ok or not branch_position_ok or not branch_velocity_ok:
-            gate_failures.append("range-branch ambiguity")
-        if not force_ok:
-            gate_failures.append("force-model drift")
-        if not covariance_transition_ok:
-            gate_failures.append("STM covariance transition")
-        if not forecast_rmse_ok:
-            gate_failures.append("global forecast RMSE")
-        if not cad_anchor_ok:
-            gate_failures.append("CAD-anchor RMSE")
-        if not nearest_cad_ok:
-            gate_failures.append("nearest-CAD error")
-        if not sensitivity_count_ok or not sensitivity_rmse_ok:
-            gate_failures.append("sensitivity RMSE drift")
-        if not sensitivity_count_ok or not sensitivity_cad_ok:
-            gate_failures.append("sensitivity CAD-anchor drift")
-        row["tier_c_forecast_gate_failures"] = ", ".join(gate_failures)
-        if not trust_ok:
-            row["tier_c_forecast_trust_status"] = "rejected-forecast-gates"
-            row["trust_claim"] = "not forecast evidence; Tier C gate rejected: " + ", ".join(gate_failures)
-        else:
-            row["tier_c_forecast_trust_status"] = thresholds.tier_c_required_trust_status
-            row["trust_claim"] = "independent-style forecast after astrometry, forecast, CAD, and sensitivity gates"
+        if not thresholds.tier_c_require_sensitivity_drift:
+            metrics["sensitivity_sweep_count"] = 0
+            metrics["sensitivity_rmse_relative_drift"] = 0.0
+            metrics["sensitivity_cad_anchor_rmse_relative_drift"] = 0.0
+        result = evaluate_tier_c_trust(metrics, shared_thresholds)
+        status = result["gate_statuses"]
+        row["tier_c_trust_contract_version"] = "shared-v1"
+        row["tier_c_trust_gate_statuses"] = status
+        row["tier_c_forecast_rmse_gate_status"] = "accepted" if status["global_forecast_rmse"] else "rejected"
+        row["tier_c_branch_ambiguity_gate_status"] = "accepted" if status["branch_ambiguity"] else "rejected"
+        row["tier_c_cad_anchor_gate_status"] = "accepted" if status["cad_anchor_rmse"] else "rejected"
+        row["tier_c_nearest_cad_gate_status"] = "accepted" if status["nearest_cad_error"] else "rejected"
+        row["tier_c_sensitivity_rmse_gate_status"] = "accepted" if status["sensitivity_rmse_drift"] else "missing-or-rejected"
+        row["tier_c_sensitivity_cad_anchor_gate_status"] = "accepted" if status["sensitivity_cad_drift"] else "missing-or-rejected"
+        row["tier_c_forecast_gate_failures"] = ", ".join(result["gate_failures"])
+        row["tier_c_forecast_trust_status"] = result["trust_status"]
+        row["trust_claim"] = result["trust_claim"]
     return annotated
 
 
@@ -1438,7 +1399,10 @@ def write_evaluation(output_root: Path, rows: list[dict[str, Any]], checks: list
     md_path = output_root / "threshold_report.md"
     if rows:
         with summary_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+            fieldnames = list(rows[0].keys())
+            for row in rows[1:]:
+                fieldnames.extend(key for key in row if key not in fieldnames)
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
     if checks:
@@ -1446,17 +1410,14 @@ def write_evaluation(output_root: Path, rows: list[dict[str, Any]], checks: list
             writer = csv.DictWriter(fh, fieldnames=list(checks[0].keys()))
             writer.writeheader()
             writer.writerows(checks)
-    json_path.write_text(
-        json.dumps(
-            {
-                "thresholds": asdict(thresholds),
-                "rows": rows,
-                "checks": checks,
-                "passed": all(check["passed"] is not False for check in checks),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    neo.write_json_artifact(
+        json_path,
+        {
+            "thresholds": asdict(thresholds),
+            "rows": rows,
+            "checks": checks,
+            "passed": all(check["passed"] is not False for check in checks),
+        },
     )
     with md_path.open("w", encoding="utf-8") as fh:
         fh.write("# NEO Benchmark Threshold Report\n\n")
@@ -1610,7 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise subprocess.CalledProcessError(result.returncode, row["command"])
     if failures:
         failure_path = args.output_root / "benchmark_failures.json"
-        failure_path.write_text(json.dumps(failures, indent=2), encoding="utf-8")
+        neo.write_json_artifact(failure_path, failures)
         print(f"wrote {failure_path}", file=sys.stderr)
         return 2
     return 0

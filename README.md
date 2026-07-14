@@ -50,9 +50,10 @@ python -m pytest
 
 Core dependencies are pinned in `requirements.txt` for reproducible local
 runs. The scientific path uses `numpy`, `scipy`, `astropy`, `matplotlib`, and
-`spiceypy`; the immersive viewer uses `PySide6`; `tensorflow` remains installed
-only so legacy ML experiments can be audited and is not part of the current
-forecast trust path.
+`spiceypy`; the immersive viewer uses `PySide6`. TensorFlow is not installed by
+the core environment. Legacy ML experiments use `requirements-legacy-ml.txt`
+inside a separate CPython 3.12 virtual environment so a native ML dependency
+failure cannot crash the forecast or viewer process.
 
 Run the default Apophis diagnostic without the numerical propagator:
 
@@ -178,6 +179,16 @@ target-aware CAD-anchor availability, mandatory non-NaN sensitivity-drift
 metrics, and the existing forecast/CAD hard-error thresholds. Apophis is the
 only CAD-anchor-required benchmark target in the default suite.
 
+Direct runs and `tools/benchmark_neos.py` use the same fail-closed trust contract
+from `tier_c_trust.py`. Missing evidence rejects rather than becoming `n/a` or a
+zero spread. Acceptance requires a converged exact solve, an analytic
+variational Jacobian, at least one admissible branch, grouped holdout validation,
+SPICE geometry, hashed ephemeris provenance, calibrated STM covariance and an OD
+uncertainty forecast, sufficient future coverage, CAD validation, and completed
+sensitivity sweeps. Generated tables are checked for schema, numeric finiteness,
+epoch ordering, interval ordering, physical sign constraints, and role
+consistency; the viewer validates a bundle before loading it.
+
 Before treating Tier C failures as forecast failures, run the synthetic OD
 truth harness. It generates deterministic topocentric astrometry from a known
 state, fits it through the same Tier C OD loop, and reports state recovery error,
@@ -202,9 +213,12 @@ robust outlier rejection with rejected observations reported, writes
 `table_tier_c_astrometry_residuals.csv`, and finishes with an exact
 forecast-model polish using the same integrator method, max step, relative
 tolerance, and absolute tolerance used by the forecast. DOP853 Tier C runs use a
-variational-equation STM path for the exact-polish Jacobian and propagate the OD
-state covariance to the forecast cutoff through the same STM rather than by
-six-state finite differences. Benchmark gates require
+variational-equation STM with analytic Newtonian, solar-1PN, and SBDB A1/A2/A3
+force partials. The measurement Jacobian differentiates the same iterative
+light-time and first-order aberration model used by the residual function. OD
+state covariance is propagated to the forecast cutoff through the same STM.
+Exact polish is accepted only after optimizer convergence and objective
+non-degradation. Benchmark gates require
 `astrometry_fit_exact_polish_status=accepted`,
 `astrometry_fit_integrator_consistency_status=accepted`, and
 `astrometry_fit_force_model=same_nbody_force_model_as_forecast`.
@@ -213,9 +227,13 @@ The astrometry weighting path reads reported ADES/MPC uncertainties when present
 and applies catalog/date/station-quality floors. A training-only debias model can
 estimate small catalog, station, and station/catalog tangent-plane offsets; the
 raw and debiased residuals are both written so bias correction is visible rather
-than hidden. Optical-only A1/A2/A3 force-parameter trials are attempted only for
-arcs with enough leverage, are bounded by physical plausibility and uncertainty
-checks, and are applied to the forecast only when the gate passes. Rejected force
+than hidden. Holdout validation uses complete observing-night blocks and reports
+the held-out nights and stations, preventing correlated rows from one night from
+appearing in both fit and validation. Optical-only A1/A2/A3 trials jointly fit
+the six-state vector and force parameters, retain state-force cross-covariance,
+and are attempted only for arcs with enough leverage. They are bounded by
+physical plausibility and uncertainty checks and are applied to the forecast
+only when the gate passes. Rejected force
 trials remain in the diagnostics as force-model drift, not as forecast evidence.
 Radar-assisted Tier C+ is deliberately kept separate: current reports mark
 `tier_c_plus_radar_status=not_configured_no_radar_range_doppler_input` unless a
@@ -439,10 +457,15 @@ When SBDB model parameters are available, radial, transverse, and normal non-gra
 ```math
 \mathbf{a}_\mathrm{NG}
 =
-A_1\,\hat{\mathbf{r}} + A_2\,\hat{\mathbf{t}} + A_3\,\hat{\mathbf{n}}
+g(r)\left(A_1\,\hat{\mathbf{r}} + A_2\,\hat{\mathbf{t}} + A_3\,\hat{\mathbf{n}}\right)
 ```
 
-where $\hat{\mathbf{r}}$ is the radial unit vector, $\hat{\mathbf{t}}$ is the along-track unit vector, and $\hat{\mathbf{n}}$ is the orbit-normal unit vector.
+where $\hat{\mathbf{r}}$ is the radial unit vector, $\hat{\mathbf{t}}$ is the
+along-track unit vector, and $\hat{\mathbf{n}}$ is the orbit-normal unit vector.
+The radial law $g(r)$ uses the SBDB `ALN`, `NK`, `NM`, `NN`, and `R0` model
+parameters when present; the Apophis model reduces to the published inverse-square
+form. The report records those parameters and does not silently apply one radial
+law to every object.
 
 ### Cascade Force Direction
 
@@ -544,8 +567,9 @@ generated from pre-cutoff astrometry only via topocentric range-grid candidates
 and staged N-body endpoint-shooting candidates; Horizons asteroid vectors are
 not used as an OD seed.
 Observer velocity is used for first-order aberration, DOP853 fits can use
-STM-composed line-of-sight partials, and covariance is inflated from held-out
-pre-cutoff residuals when enough observations are available. Residuals are
+analytic STM-composed force/light-time/aberration partials, and covariance is
+inflated from grouped held-out observing nights when enough observations are
+available. Residuals are
 reported raw and debiased by observation and summarized by station/catalog/date
 role before any forecast trust claim is accepted.
 Purpose: closest supported protocol to independent forecasting.
@@ -773,36 +797,44 @@ These values are run-dependent because Horizons and SBDB are queried live. They 
 
 ### Latest Tier C Gate Status
 
-A compact Apophis Tier C smoke run on 2026-07-12 used a public MPC/SPICE-backed
+A compact Apophis Tier C smoke run on 2026-07-13 used a public MPC/SPICE-backed
 astrometry bundle with 506 source observations. The quality-balanced selector
-kept 36 observations, the exact forecast-model polish was accepted, the DOP853
-variational-equation Jacobian was accepted, and the covariance transition used
-`stm_variational_state_transition_to_cutoff`. The run still failed the
-independent forecast gates and must not be reported as forecast evidence:
+kept 36 observations. The staged exact-model solve used analytic state,
+A1/A2/A3, iterated light-time, and aberration sensitivities; the grouped-night
+holdout and one surviving range branch passed the preforecast gates. The run
+still failed the independent forecast gates and must not be reported as
+forecast evidence:
 
 | Gate or metric | Latest value |
 |---|---:|
 | Selection gate | `accepted` |
 | Exact forecast-model polish | `accepted` |
 | Integrator consistency gate | `accepted` |
-| STM/variational OD status | `accepted` |
-| Astrometry fit RMS | `313.69 arcsec` |
-| Astrometry holdout RMS | `55.90 arcsec` |
+| STM/variational OD status | `accepted_analytic_state_a1_a2_a3_light_time_aberration` |
+| Astrometry fit RMS | `0.979 arcsec` |
+| Grouped-night holdout RMS | `1.802 arcsec` |
+| Admissible branches | `1` |
 | Debias status | `accepted` |
-| Force-parameter gate | `rejected` |
-| Astrometry preforecast gate | `rejected` |
+| Force-parameter adjustment | `not applied; <0.02% fit improvement` |
+| Force Jacobian rank / condition | `8 / 5.94e14` |
+| Astrometry preforecast gate | `accepted` |
 | Tier C forecast trust | `rejected-forecast-gates` |
-| Horizons validation RMSE | `138,936,277 km` |
-| CAD-anchor RMSE | `102,838,379 km` |
-| Nearest CAD error | `102,838,379 km` |
+| Horizons validation RMSE | `66,099,875 km` |
+| CAD-anchor RMSE | `2,300,921 km` |
+| Nearest CAD error | `2,300,921 km` |
+| Validation samples | `98` (`365` required) |
+| Sensitivity evidence | `missing in direct smoke run` |
 
-This is a useful failure: the current code now distinguishes a diverse,
-SPICE-backed input selection, accepted exact-polish solve, active STM
-linearization, and attempted-but-rejected optical force-parameter fit from a
-scientifically unacceptable OD/forecast result. The remaining problem is
-predictor fidelity, not metadata plumbing. The smoke run skipped plots and used
-a compact perturber/cadence configuration, so it is only a fast gate diagnostic,
-not a full benchmark claim.
+This is a narrower and more informative failure than the archived run. The OD
+fit, held-out astrometry, exact-model consistency, observer geometry,
+ephemeris provenance, branch, and covariance gates now pass. The optical arc
+cannot identify all three non-gravitational parameters: its scaled 9-parameter
+Jacobian has rank 8 and poor conditioning, so the trial is rejected and the
+source-backed SBDB values are retained. The remaining failures are forecast
+coverage, global trajectory error, CAD error, and absent sensitivity-sweep
+evidence. This smoke run deliberately used a 10-day cadence with no encounter
+refinement, so its CAD metric is diagnostic only; it is not the required
+high-fidelity benchmark.
 
 ## Scientific Limitations
 
