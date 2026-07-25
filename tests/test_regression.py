@@ -13,6 +13,7 @@ import pytest
 import asteroid_neo as neo
 import neo_infographic_viewer as viewer
 from tools import benchmark_neos as bench
+from tools import fetch_mpc_astrometry as fetch_mpc
 from tier_c_trust import evaluate_tier_c_trust
 
 
@@ -249,14 +250,23 @@ def test_shared_tier_c_trust_contract_requires_every_gate() -> None:
         "astrometry_fit_variational_equations_status": "accepted_analytic_force_light_time_aberration",
         "astrometry_geometry_validation_status": "accepted",
         "astrometry_observer_geometry_models": ["spice_itrf93_to_j2000_ecliptic"],
+        "astrometry_observer_kernel_provenance_status": "accepted",
         "astrometry_ephemeris_consistency_status": "accepted",
+        "astrometry_state_convention_status": "accepted",
+        "astrometry_state_convention_metadata_status": "accepted-explicit",
+        "state_convention_status": "accepted",
+        "astrometry_selection_gate_status": "accepted",
+        "astrometry_debias_status": "accepted",
         "astrometry_observation_count": 72,
         "astrometry_arc_days": 180.0,
         "astrometry_station_count": 12,
+        "astrometry_selection_selected_apparition_count": 3,
+        "astrometry_selection_apparition_coverage_fraction": 1.0,
         "astrometry_fit_rms_arcsec": 0.4,
         "astrometry_fit_holdout_count": 8,
         "astrometry_fit_holdout_rms_arcsec": 0.6,
-        "astrometry_holdout_strategy": "grouped_night_station_block",
+        "astrometry_holdout_strategy": "leave_one_apparition_out",
+        "astrometry_square_root_information_status": "accepted_qr_square_root_information",
         "astrometry_branch_accepted_count": 2,
         "astrometry_branch_ambiguity_status": "accepted",
         "astrometry_branch_cutoff_position_spread_km": 100.0,
@@ -266,6 +276,11 @@ def test_shared_tier_c_trust_contract_requires_every_gate() -> None:
         "astrometry_state_covariance_transition_status": "stm_variational_state_transition_to_cutoff",
         "od_covariance_forecast_status": "ok",
         "od_covariance_width90_km_median_validation": 1000.0,
+        "tier_c_state_substitution_status": "accepted-propagator-parity",
+        "tier_c_clone_bplane_status": "accepted",
+        "tier_c_clone_bplane_xi_width90_km": 1000.0,
+        "tier_c_clone_bplane_zeta_width90_km": 1000.0,
+        "tier_c_encounter_validation_status": "accepted",
         "validation_sample_count": 730,
         "forecast_lead_time_days": 730.0,
         "validation_rmse_km": 1000.0,
@@ -278,6 +293,30 @@ def test_shared_tier_c_trust_contract_requires_every_gate() -> None:
         "sensitivity_cad_anchor_rmse_relative_drift": 0.01,
     }
     assert evaluate_tier_c_trust(metrics)["accepted"] is True
+
+    excessive_bplane = dict(metrics)
+    excessive_bplane["tier_c_clone_bplane_zeta_width90_km"] = 300_000.0
+    bplane_rejected = evaluate_tier_c_trust(excessive_bplane)
+    assert bplane_rejected["accepted"] is False
+    assert "nonlinear clone b-plane propagation" in bplane_rejected["gate_failures"]
+
+    radar_required = dict(metrics)
+    radar_required["tier_c_plus_radar_required"] = True
+    assert evaluate_tier_c_trust(radar_required)["accepted"] is False
+    radar_required.update(
+        {
+            "tier_c_plus_radar_status": "accepted_radar_assisted_tier_c_plus",
+            "tier_c_plus_radar_observation_count": 4,
+            "tier_c_plus_radar_normalized_rms": 0.8,
+        }
+    )
+    assert evaluate_tier_c_trust(radar_required)["accepted"] is True
+
+    inferred_metadata = dict(metrics)
+    inferred_metadata[
+        "astrometry_state_convention_metadata_status"
+    ] = "rejected-inferred-legacy-metadata"
+    assert evaluate_tier_c_trust(inferred_metadata)["accepted"] is False
 
     metrics["astrometry_branch_accepted_count"] = 0
     rejected = evaluate_tier_c_trust(metrics)
@@ -330,8 +369,260 @@ def test_tier_c_astrometry_selector_balances_dense_cluster() -> None:
     assert indices[-1] == count - 1
     assert len(set(thinned["station"])) >= 8
     assert "Gaia2" in set(thinned["astcat"])
-    assert diagnostics["astrometry_selection_method"] == "quality_balanced_temporal_station_catalog_cap"
+    assert (
+        diagnostics["astrometry_selection_method"]
+        == "quality_balanced_multi_apparition_temporal_station_catalog_cap"
+    )
     assert diagnostics["astrometry_selection_selected_station_count"] >= 8
+
+
+def test_tier_c_astrometry_selector_preserves_multi_apparition_coverage() -> None:
+    import numpy as np
+
+    jd = np.concatenate(
+        [
+            2453000.0 + np.arange(30, dtype=float),
+            2455000.0 + np.arange(30, dtype=float),
+            2459000.0 + np.arange(30, dtype=float),
+        ]
+    )
+    count = len(jd)
+    obs = {
+        "jd": jd,
+        "sigma_arcsec": np.linspace(0.2, 1.5, count),
+        "station": np.asarray([f"S{i % 9:02d}" for i in range(count)], dtype=object),
+        "astcat": np.asarray(["Gaia2" if i % 2 else "USNOB1" for i in range(count)], dtype=object),
+        "obsid": np.asarray([f"obs-{i}" for i in range(count)], dtype=object),
+        "observer": np.zeros((count, 3), dtype=float),
+    }
+
+    thinned, indices, diagnostics = neo._thin_pre_cutoff_astrometry(obs, 24)
+
+    assert len(indices) == 24
+    assert len(thinned["jd"]) == 24
+    assert diagnostics["astrometry_selection_source_apparition_count"] == 3
+    assert diagnostics["astrometry_selection_selected_apparition_count"] == 3
+    assert diagnostics["astrometry_selection_apparition_coverage_fraction"] == pytest.approx(1.0)
+    assert diagnostics["astrometry_selection_span_coverage_fraction"] == pytest.approx(1.0)
+
+
+def test_state_convention_audit_accepts_explicit_contract_and_rejects_mismatch() -> None:
+    import numpy as np
+
+    jd = np.asarray([2459000.0, 2459001.0], dtype=float)
+    state = np.asarray(
+        [
+            [1.0, 0.1, 0.0, 0.0, 0.017, 0.0],
+            [1.0, 0.117, 0.0, 0.0, 0.017, 0.0],
+        ],
+        dtype=float,
+    )
+    metadata = {
+        "state_origin": ["SSB", "SSB"],
+        "state_frame": ["J2000_ecliptic", "J2000_ecliptic"],
+        "time_scale": ["TDB", "TDB"],
+        "position_unit": ["au", "au"],
+        "velocity_unit": ["au/day", "au/day"],
+        "ra_dec_frame": ["ICRF", "ICRF"],
+    }
+
+    accepted = neo._audit_state_conventions(
+        "barycentric",
+        jd,
+        state,
+        observer_au=state[:, :3] * 0.9,
+        metadata=metadata,
+    )
+    assert accepted["state_convention_status"] == "accepted"
+
+    mismatched = dict(metadata)
+    mismatched["state_origin"] = ["SUN", "SUN"]
+    mismatched["time_scale"] = ["UTC", "UTC"]
+    with pytest.raises(neo.SourceError, match="state convention audit failed"):
+        neo._audit_state_conventions(
+            "barycentric",
+            jd,
+            state,
+            observer_au=state[:, :3] * 0.9,
+            metadata=mismatched,
+        )
+
+
+def test_major_asteroid_perturbers_use_horizons_small_body_commands() -> None:
+    assert neo.PLANETARY_PERTURBERS["ceres"]["command"] == "1;"
+    assert neo.PLANETARY_PERTURBERS["pallas"]["command"] == "2;"
+    assert neo.PLANETARY_PERTURBERS["vesta"]["command"] == "4;"
+    assert neo._horizons_command("2;") == "2;"
+
+
+def test_earth_j2_analytic_jacobian_matches_finite_difference() -> None:
+    import numpy as np
+
+    position = np.asarray([8.0e-5, -5.0e-5, 3.0e-5], dtype=float)
+    _, analytic = neo._earth_j2_acceleration_and_jacobian_au_d2(position)
+    step = 1.0e-10
+    finite_difference = np.zeros((3, 3), dtype=float)
+    for axis in range(3):
+        offset = np.zeros(3, dtype=float)
+        offset[axis] = step
+        plus, _ = neo._earth_j2_acceleration_and_jacobian_au_d2(position + offset)
+        minus, _ = neo._earth_j2_acceleration_and_jacobian_au_d2(position - offset)
+        finite_difference[:, axis] = (plus - minus) / (2.0 * step)
+
+    assert analytic == pytest.approx(finite_difference, rel=2.0e-7, abs=1.0e-14)
+
+
+def test_earth_hyperbolic_b_vector_matches_two_body_invariants() -> None:
+    import numpy as np
+
+    periapsis_km = 40_000.0
+    expected_v_infinity_km_s = 5.0
+    earth_mu_km3_s2 = neo.GM_EARTH_M3_S2 / 1.0e9
+    periapsis_speed_km_s = math.sqrt(
+        expected_v_infinity_km_s**2
+        + 2.0 * earth_mu_km3_s2 / periapsis_km
+    )
+    incoming, b_vector, v_infinity, eccentricity = (
+        neo._earth_hyperbolic_asymptote_b_vector(
+            np.asarray([periapsis_km, 0.0, 0.0]),
+            np.asarray([0.0, periapsis_speed_km_s, 0.0]),
+        )
+    )
+
+    expected_eccentricity = (
+        1.0
+        + periapsis_km * expected_v_infinity_km_s**2 / earth_mu_km3_s2
+    )
+    expected_b_km = (
+        periapsis_km * periapsis_speed_km_s / expected_v_infinity_km_s
+    )
+    assert np.linalg.norm(incoming) == pytest.approx(1.0)
+    assert v_infinity == pytest.approx(expected_v_infinity_km_s)
+    assert eccentricity == pytest.approx(expected_eccentricity)
+    assert np.linalg.norm(b_vector) == pytest.approx(expected_b_km)
+    assert np.dot(incoming, b_vector) == pytest.approx(0.0, abs=1.0e-9)
+
+
+def test_tier_c_radar_parser_and_repeated_epoch_schema(tmp_path: Path) -> None:
+    radar = tmp_path / "radar.csv"
+    radar.write_text(
+        "jd_tdb,measurement_type,value,sigma,observer_x_au,observer_y_au,observer_z_au,"
+        "observer_vx_au_d,observer_vy_au_d,observer_vz_au_d,stn\n"
+        "2459000.0,range_km,40000000,5,1,0,0,0,0.017,0,DSS-14\n"
+        "2459000.0,range_rate_km_s,-1.25,0.001,1,0,0,0,0.017,0,DSS-14\n"
+        "2459100.0,range_km,39000000,5,1,0,0,0,0.017,0,DSS-14\n",
+        encoding="utf-8",
+    )
+    rows = neo._read_pre_cutoff_radar(radar, 2459050.0)
+    assert [row["measurement_type"] for row in rows] == ["range_km", "range_rate_km_s"]
+    assert rows[1]["observed_value"] == pytest.approx(-1.25)
+
+    table = tmp_path / "table_tier_c_state_substitution_diagnostics.csv"
+    table.write_text(
+        "scenario,horizon_days,jd_tdb,position_error_km,velocity_error_m_s,"
+        "geocentric_range_error_km,state_origin,state_frame\n"
+        "horizons_cutoff_state,0,2459000.0,0,0,0,SSB,J2000_ecliptic\n"
+        "tier_c_cutoff_state,0,2459000.0,10,0.1,5,SSB,J2000_ecliptic\n",
+        encoding="utf-8",
+    )
+    neo.validate_csv_table(table)
+
+
+def test_mpc_acquisition_retries_deadline_and_atomic_failure_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel = tmp_path / "fixture.bsp"
+    kernel.write_bytes(b"fixture-kernel")
+    kernel_manifest, kernel_set_hash = fetch_mpc._kernel_manifest([kernel])
+    assert kernel_manifest[0]["size_bytes"] == len(b"fixture-kernel")
+    assert len(kernel_manifest[0]["sha256"]) == 64
+    assert len(kernel_set_hash) == 64
+
+    calls: list[str] = []
+
+    def flaky_request(
+        url: str,
+        payload: dict[str, object],
+        method: str,
+        timeout_seconds: float,
+    ) -> dict[str, bool]:
+        calls.append(method)
+        if len(calls) < 3:
+            raise OSError("transient")
+        return {"ok": True}
+
+    monkeypatch.setattr(fetch_mpc, "_json_request", flaky_request)
+    assert fetch_mpc._get_json(
+        "https://fixture.invalid",
+        {},
+        retries=3,
+        backoff_seconds=0.0,
+    ) == {"ok": True}
+    assert calls == ["GET", "GET", "GET"]
+
+    with pytest.raises(TimeoutError, match="deadline exceeded"):
+        fetch_mpc._get_json(
+            "https://fixture.invalid",
+            {},
+            deadline_monotonic=fetch_mpc.time.monotonic() - 1.0,
+            retries=1,
+        )
+
+    output = tmp_path / "astrometry.csv"
+    failure = tmp_path / "failure.json"
+
+    def fail_build(*args: object, **kwargs: object) -> dict[str, object]:
+        raise RuntimeError("fixture acquisition failure")
+
+    monkeypatch.setattr(fetch_mpc, "build_tier_c_csv", fail_build)
+    result = fetch_mpc.main(
+        [
+            "--target",
+            "99942",
+            "--cutoff-date",
+            "2021-05-22",
+            "--output",
+            str(output),
+            "--failure-report",
+            str(failure),
+        ]
+    )
+    payload = json.loads(failure.read_text(encoding="utf-8"))
+    assert result == 2
+    assert output.exists() is False
+    assert payload["partial_output_committed"] is False
+    assert payload["fallback_used"] is False
+
+
+def test_encounter_validation_requires_every_window(tmp_path: Path) -> None:
+    import numpy as np
+
+    encounter_jd = 2000.0
+    full_jd = np.arange(encounter_jd - 365.0, encounter_jd + 61.0, 1.0)
+    diagnostics: dict[str, object] = {}
+    paths = neo._write_tier_c_encounter_validation(
+        tmp_path,
+        full_jd,
+        np.zeros(len(full_jd), dtype=float),
+        encounter_jd,
+        diagnostics,
+    )
+    assert paths
+    assert diagnostics["tier_c_encounter_validation_status"] == "accepted"
+
+    sparse_diagnostics: dict[str, object] = {}
+    neo._write_tier_c_encounter_validation(
+        tmp_path / "sparse",
+        np.arange(encounter_jd - 10.0, encounter_jd + 11.0, 1.0),
+        np.zeros(21, dtype=float),
+        encounter_jd,
+        sparse_diagnostics,
+    )
+    assert sparse_diagnostics["tier_c_encounter_validation_status"] == "rejected"
+    assert "pre_encounter_365_to_30d" in sparse_diagnostics[
+        "tier_c_encounter_validation_failed_windows"
+    ]
 
 
 def test_tier_c_astrometry_fit_uses_nbody_od_model(tmp_path: Path) -> None:
@@ -691,7 +982,7 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     bundles: list[Path] = []
-    for name, diagnostics_patch in {
+    fixture_profiles = {
         "tier_b": {
             "prediction_mode": "tier_b_horizons_pre_cutoff_forecast",
             "forecast_tier": "B",
@@ -718,11 +1009,13 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
             "astrometry_observation_count": 8,
             "astrometry_fit_retained_count": 8,
             "astrometry_fit_holdout_count": 2,
-            "astrometry_station_count": 2,
-            "astrometry_selection_gate_status": "accepted",
-            "astrometry_selection_selected_station_count": 2,
-            "astrometry_selection_selected_catalog_count": 1,
-            "astrometry_arc_days": 2.0,
+                "astrometry_station_count": 2,
+                "astrometry_selection_gate_status": "accepted",
+                "astrometry_selection_selected_station_count": 2,
+                "astrometry_selection_selected_catalog_count": 1,
+                "astrometry_selection_selected_apparition_count": 3,
+                "astrometry_selection_apparition_coverage_fraction": 1.0,
+                "astrometry_arc_days": 2.0,
             "astrometry_fit_rms_arcsec": 0.5,
             "astrometry_fit_holdout_rms_arcsec": 0.5,
             "astrometry_fit_raw_rms_arcsec": 0.5,
@@ -742,23 +1035,35 @@ def test_benchmark_tier_b_and_tier_c_gates_accept_fixture(tmp_path: Path) -> Non
                 "astrometry_fit_integrator_consistency_status": "accepted",
             "astrometry_uses_horizons_seed": False,
                 "astrometry_observer_geometry_models": ["fixture_topocentric"],
+                "astrometry_observer_kernel_provenance_status": "accepted",
                 "astrometry_geometry_validation_status": "accepted",
                 "astrometry_ephemeris_consistency_status": "accepted",
-                "astrometry_holdout_strategy": "grouped_night_station_block",
+                "astrometry_state_convention_status": "accepted",
+                "astrometry_state_convention_metadata_status": "accepted-explicit",
+                "state_convention_status": "accepted",
+                "astrometry_holdout_strategy": "leave_one_apparition_out",
+                "astrometry_square_root_information_status": "accepted_qr_square_root_information",
                 "astrometry_covariance_calibration_status": "heldout_residual_inflated",
             "astrometry_state_covariance_transition_status": "stm_variational_state_transition_to_cutoff",
             "astrometry_branch_ambiguity_status": "accepted",
             "astrometry_branch_accepted_count": 2,
             "astrometry_branch_cutoff_position_spread_km": 100.0,
             "astrometry_branch_cutoff_velocity_spread_m_s": 0.01,
-            "od_covariance_forecast_status": "ok",
+                "od_covariance_forecast_status": "ok",
                 "od_covariance_width90_km_median_validation": 10.0,
+                "tier_c_state_substitution_status": "accepted-propagator-parity",
+                "tier_c_clone_bplane_status": "accepted",
+                "tier_c_clone_bplane_xi_width90_km": 10.0,
+                "tier_c_clone_bplane_zeta_width90_km": 10.0,
+                "tier_c_encounter_validation_status": "accepted",
                 "cad_anchor_scored_count": 2,
             "sensitivity_sweep_count": 2,
             "sensitivity_rmse_relative_drift": 0.01,
             "sensitivity_cad_anchor_rmse_relative_drift": 0.01,
         },
-    }.items():
+    }
+    fixture_profiles["tier_c_dense"] = dict(fixture_profiles["tier_c"])
+    for name, diagnostics_patch in fixture_profiles.items():
         bundle = tmp_path / name
         bundle.mkdir()
         report = json.loads((FIXTURE_BUNDLE / "report.json").read_text(encoding="utf-8"))
@@ -971,8 +1276,75 @@ def test_benchmark_manifest_adds_tier_c_when_astrometry_exists(tmp_path: Path) -
     assert len(tier_c_rows) >= 3
     assert {row["target_label"] for row in tier_c_rows} == {"apophis"}
     assert all(row["astrometry_csv"].endswith("apophis.csv") for row in tier_c_rows)
-    assert tier_c_rows[0]["date_min"] == "2025-06-15"
+    assert tier_c_rows[0]["date_min"] == "2025-12-12"
     assert all(row["force_model_role"] == "standard_nbody_baseline_no_hypothesis_cascade" for row in tier_c_rows)
     command = tier_c_rows[0]["command"]
-    assert command[command.index("--astrometry-start-date") + 1] == "2025-06-18"
+    assert command[command.index("--astrometry-start-date") + 1] == "2025-12-15"
     assert command[command.index("--cascade-vector-weights") + 1] == "0,0,0"
+
+
+def test_benchmark_manifest_separates_radar_tier_c_plus_sensitivity(
+    tmp_path: Path,
+) -> None:
+    astrometry_root = tmp_path / "astrometry"
+    radar_root = tmp_path / "radar"
+    astrometry_root.mkdir()
+    radar_root.mkdir()
+    (astrometry_root / "apophis.csv").write_text(
+        "jd_tdb,ra_deg,dec_deg,observer_x_au,observer_y_au,observer_z_au\n"
+        "2459000,1,2,0,0,0\n",
+        encoding="utf-8",
+    )
+    (radar_root / "apophis.csv").write_text(
+        "jd_tdb,measurement_type,value,sigma,observer_x_au,observer_y_au,observer_z_au\n"
+        "2459000,range_km,1000000,1,0,0,0\n",
+        encoding="utf-8",
+    )
+
+    manifest = bench.build_manifest(
+        tmp_path / "benchmark",
+        astrometry_root=astrometry_root,
+        include_tier_c=True,
+        radar_root=radar_root,
+    )
+    radar_rows = [row for row in manifest if row["radar_csv"]]
+    assert len(radar_rows) == 2
+    assert {
+        row["prediction_mode"]
+        for row in radar_rows
+    } == {"tier_c_plus_radar_pre_cutoff_forecast"}
+    assert all("--radar-csv" in row["command"] for row in radar_rows)
+
+
+def test_benchmark_sensitivity_drift_rejects_incomplete_numeric_sweep() -> None:
+    rows = [
+        {
+            "target": "99942",
+            "prediction_mode": "tier_c_astrometry_pre_cutoff_forecast",
+            "validation_rmse_km": 100.0,
+            "cad_anchor_rmse_km": 10.0,
+        },
+        {
+            "target": "99942",
+            "prediction_mode": "tier_c_astrometry_pre_cutoff_forecast",
+            "validation_rmse_km": float("nan"),
+            "cad_anchor_rmse_km": 11.0,
+        },
+    ]
+
+    annotated = bench._annotate_sensitivity_metrics(
+        rows,
+        bench.BenchmarkThresholds(),
+    )
+
+    assert all(row["sensitivity_sweep_count"] == 1 for row in annotated)
+    assert all(
+        row["sensitivity_rmse_relative_drift"]
+        == bench.MISSING_SENSITIVITY_DRIFT
+        for row in annotated
+    )
+    assert all(
+        row["sensitivity_rmse_drift_status"]
+        == "missing_required_sensitivity_sweep"
+        for row in annotated
+    )

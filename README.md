@@ -76,7 +76,7 @@ python Clude_gen-V5.py \
   --uncertainty-samples 384 \
   --cascade-vector-weights 1,0,1 \
   --dynamics-frame barycentric \
-  --nbody-bodies mercury,venus,earth,moon,mars,jupiter,saturn,uranus,neptune \
+  --nbody-bodies mercury,venus,earth,moon,mars,jupiter,saturn,uranus,neptune,ceres,pallas,vesta \
   --integrator-method DOP853 \
   --integrator-max-step-days 0.125 \
   --integrator-rtol 1e-11 \
@@ -165,29 +165,32 @@ are `jd_tdb` or `date_tdb`, `ra_deg`, `dec_deg`, and `observer_x_au`,
 `observer_y_au`, `observer_z_au` in the selected dynamics frame. Strict runs
 should also carry `observer_vx_au_d`, `observer_vy_au_d`,
 `observer_vz_au_d`, `stn`, `astcat`, and per-observation uncertainty fields.
+Trusted runs must explicitly provide `state_origin`, `state_frame`,
+`time_scale`, `position_unit`, `velocity_unit`, and `ra_dec_frame`; legacy
+files may be diagnosed with inferred defaults but cannot pass the convention
+gate.
 If observer velocity columns are absent, Tier C estimates them by finite
 differencing the observer-position sequence. The
 `--allow-partial` flag is intentionally explicit: without it, threshold
-evaluation requires the configured full Apophis benchmark suite. Default Tier C gates
-also require at least 30 total and retained astrometric observations, at least
-two stations, at least a 7-day arc, observation-only OD seeding, held-out
-covariance calibration, STM covariance propagation, SPICE-generated observer
-geometry, an accepted pre-forecast astrometry holdout gate, an accepted
-pre-cutoff branch-stability gate, accepted debiasing/force-parameter gates,
-accepted post-forecast RMSE trust gates,
-target-aware CAD-anchor availability, mandatory non-NaN sensitivity-drift
-metrics, and the existing forecast/CAD hard-error thresholds. Apophis is the
-only CAD-anchor-required benchmark target in the default suite.
+evaluation requires the configured full Apophis benchmark suite. Default Tier C
+gates require at least 30 retained observations, two stations, three
+apparitions with at least 80% source-apparition coverage, a 7-day minimum arc,
+observation-only OD seeding, independent holdout validation, QR square-root
+information covariance, SPICE observer geometry, explicit frame/time/unit
+audits, branch stability, bounded nonlinear clone b-plane width, all encounter
+windows, target-aware CAD availability, and non-NaN sensitivity drift. Apophis
+is the only CAD-anchor-required target in the default suite.
 
 Direct runs and `tools/benchmark_neos.py` use the same fail-closed trust contract
 from `tier_c_trust.py`. Missing evidence rejects rather than becoming `n/a` or a
 zero spread. Acceptance requires a converged exact solve, an analytic
-variational Jacobian, at least one admissible branch, grouped holdout validation,
-SPICE geometry, hashed ephemeris provenance, calibrated STM covariance and an OD
-uncertainty forecast, sufficient future coverage, CAD validation, and completed
-sensitivity sweeps. Generated tables are checked for schema, numeric finiteness,
-epoch ordering, interval ordering, physical sign constraints, and role
-consistency; the viewer validates a bundle before loading it.
+variational Jacobian, at least one admissible branch, grouped holdout
+validation, SPICE geometry, hashed ephemeris provenance, calibrated STM
+covariance, propagator state-substitution parity, nonlinear b-plane clones,
+encounter-window validation, sufficient future coverage, CAD validation, and
+completed sensitivity sweeps. Generated tables are checked for schema, numeric
+finiteness, epoch ordering, interval ordering, physical sign constraints, and
+role consistency; the viewer validates a bundle before loading it.
 
 Before treating Tier C failures as forecast failures, run the synthetic OD
 truth harness. It generates deterministic topocentric astrometry from a known
@@ -201,43 +204,52 @@ python astro.py --synthetic-od-truth-test --synthetic-od-output-dir outputs/synt
 The Tier C OD loop fits the state at the last retained pre-cutoff observation,
 then propagates that fitted state to the declared forecast cutoff. This avoids
 solving a poorly conditioned multi-year backward OD problem at every residual
-evaluation. Initial states are still observation-only: the seed pool combines a
-range-grid initializer with N-body endpoint shooting across the pre-cutoff
-angular arc. Dense bundles are thinned with a quality-balanced selector that
-keeps endpoint coverage while preserving station and catalog diversity; the
-selection gate is reported separately from OD quality.
+evaluation. Initial states are observation-only: the seed pool combines a
+range-grid initializer with N-body endpoint shooting. Dense bundles are thinned
+with a quality-balanced multi-apparition selector that preserves endpoints,
+apparitions, stations, catalogs, and reported quality. The benchmark no longer
+uses the former 58/180-day recent-arc bottleneck; its Tier C profiles retain
+160-192 representative rows across the full supplied pre-cutoff arc.
 
 The benchmark profile keeps range-diverse seed candidates, stages differential
-correction through short-arc, multi-night, and full-pre-cutoff masks, performs
+correction through short-arc, multi-apparition, and full-pre-cutoff masks, performs
 robust outlier rejection with rejected observations reported, writes
 `table_tier_c_astrometry_residuals.csv`, and finishes with an exact
 forecast-model polish using the same integrator method, max step, relative
 tolerance, and absolute tolerance used by the forecast. DOP853 Tier C runs use a
 variational-equation STM with analytic Newtonian, solar-1PN, and SBDB A1/A2/A3
 force partials. The measurement Jacobian differentiates the same iterative
-light-time and first-order aberration model used by the residual function. OD
-state covariance is propagated to the forecast cutoff through the same STM.
+light-time and first-order aberration model used by the residual function. The
+expensive exact variational polish runs once after coarse branch selection
+rather than once per seed. OD covariance comes from the QR square-root
+information factor and is propagated to the cutoff through the same STM.
 Exact polish is accepted only after optimizer convergence and objective
 non-degradation. Benchmark gates require
 `astrometry_fit_exact_polish_status=accepted`,
 `astrometry_fit_integrator_consistency_status=accepted`, and
 `astrometry_fit_force_model=same_nbody_force_model_as_forecast`.
 
-The astrometry weighting path reads reported ADES/MPC uncertainties when present
-and applies catalog/date/station-quality floors. A training-only debias model can
+The astrometry weighting path reads separate ADES/MPC RA and Dec uncertainties
+and correlation when present, whitens the tangent-plane residuals with that
+2-by-2 covariance, and applies catalog/date/station-quality floors. The same
+whitening is used by state-only and A1/A2/A3 residuals and Jacobians. A
+training-only debias model can
 estimate small catalog, station, and station/catalog tangent-plane offsets; the
 raw and debiased residuals are both written so bias correction is visible rather
-than hidden. Holdout validation uses complete observing-night blocks and reports
-the held-out nights and stations, preventing correlated rows from one night from
-appearing in both fit and validation. Optical-only A1/A2/A3 trials jointly fit
+than hidden. Holdout validation removes a complete internal apparition when at
+least three exist, otherwise it falls back to complete observing-night blocks.
+Optical-only A1/A2/A3 trials jointly fit
 the six-state vector and force parameters, retain state-force cross-covariance,
 and are attempted only for arcs with enough leverage. They are bounded by
 physical plausibility and uncertainty checks and are applied to the forecast
 only when the gate passes. Rejected force
 trials remain in the diagnostics as force-model drift, not as forecast evidence.
-Radar-assisted Tier C+ is deliberately kept separate: current reports mark
-`tier_c_plus_radar_status=not_configured_no_radar_range_doppler_input` unless a
-future radar/range-Doppler ingestion and weighting path is added.
+Radar-assisted Tier C+ is deliberately separate. Supply `--radar-csv` directly
+or `--radar-root` to the benchmark runner. Radar CSVs accept `jd_tdb` or
+`date_tdb`, `measurement_type` (`range_km` or `range_rate_km_s`), `value`,
+`sigma`, observer position/velocity columns, and `stn`. Range/range-rate
+residuals and the Tier C+ decision are reported separately from optical-only
+Tier C.
 
 Tier B and Tier C benchmark trust paths use a standard-force baseline with the
 hypothesis cascade/phasing disabled; the hypothesis layer remains a diagnostic,
@@ -245,12 +257,11 @@ not part of the forecast trust claim. The default Tier C profile also propagates
 the best competing pre-cutoff OD branches to the forecast cutoff; if multiple
 low-residual branches diverge by more than the configured position or velocity
 spread limits, the preforecast gate is rejected as range-branch ambiguous before
-any future Horizons/CAD validation is considered. It also enforces a recent-arc
-guard (`--astrometry-max-arc-days 180`) so a sparse multi-year astrometry bundle
-fails fast before the expensive OD solve; use a denser pre-cutoff bundle or
-deliberately relax that guard for a slower long-arc diagnostic. Benchmark
-execution also has a per-profile runtime guard; a timeout writes a failure
-`report.json` so threshold evaluation fails explicitly instead of hanging.
+any future Horizons/CAD validation is considered. Posterior Monte Carlo clones,
+line-of-variations samples, and every surviving range branch are propagated
+nonlinearly through the 2029 encounter. Benchmark execution has a per-profile
+runtime guard; a timeout writes a failure `report.json` so threshold evaluation
+fails explicitly instead of hanging.
 
 Real Tier C input CSVs can be prepared from public MPC astrometry and MPC
 observatory-code geometry:
@@ -260,15 +271,27 @@ python tools/fetch_mpc_astrometry.py \
   --target 99942 \
   --cutoff-date 2021-05-22 \
   --output data/astrometry/apophis.csv \
-  --max-observations 64
+  --max-observations 256 \
+  --overall-timeout-seconds 900 \
+  --request-retries 4 \
+  --obscode-cache data/mpc_obscode_cache.json
 ```
 
-The helper uses the MPC Observations API for ADES optical astrometry, the MPC
+`--max-observations` is a balanced multi-apparition cap, not a latest-N slice;
+use `0` to retain every usable row. The helper uses the MPC Observations API for
+ADES optical astrometry, the MPC
 Observatory Codes API for fixed-site parallax constants, and JPL Horizons Earth
 vectors to write observer positions and velocities in the selected dynamics
 frame. For stricter station geometry, use `--observer-geometry spice` with
 explicit `--spice-kernel` paths; this requires pinned `spiceypy` plus suitable
-SPK/PCK/LSK/FK kernels and fails closed if the kernels are unavailable.
+SPK/PCK/LSK/FK kernels and fails closed if the kernels are unavailable. Fetches
+have an overall deadline, bounded exponential-backoff retries, persistent
+observatory-code caching, atomic output replacement, and a structured
+`astrometry_fetch_failure.json`. A failed refresh never silently substitutes an
+older bundle. Successful SPICE acquisition writes an atomic
+`apophis.provenance.json`, records every kernel path/size/SHA-256, and stamps
+the aggregate kernel-set fingerprint onto every observation row; missing or
+mixed fingerprints reject the observer-geometry trust gate.
 For Tier C runs, choose `--date-min` early enough to cover the pre-cutoff
 astrometry arc so the same planetary perturber vectors are available during the
 orbit-determination fit and the forward forecast.
@@ -568,13 +591,18 @@ and staged N-body endpoint-shooting candidates; Horizons asteroid vectors are
 not used as an OD seed.
 Observer velocity is used for first-order aberration, DOP853 fits can use
 analytic STM-composed force/light-time/aberration partials, and covariance is
-inflated from grouped held-out observing nights when enough observations are
-available. Residuals are
+inflated from a held-out apparition, or grouped observing nights when fewer than
+three apparitions are available. Residuals are
 reported raw and debiased by observation and summarized by station/catalog/date
 role before any forecast trust claim is accepted.
 Purpose: closest supported protocol to independent forecasting.
 Trust claim: strongest available in this repository, but still not a replacement
 for professional orbit determination.
+
+Tier C+: Radar-assisted pre-cutoff forecast
+Starts from the optical Tier C solution and adds pre-cutoff range/range-rate
+constraints. It is reported and benchmarked separately; a Tier C+ result is not
+used to make the optical-only Tier C claim look stronger.
 ```
 
 Examples:
@@ -583,6 +611,7 @@ Examples:
 python astro.py --dynamics --forecast-tier A --state-refresh-days 30
 python astro.py --dynamics --forecast-tier B --validation-start-date 2028-01-01
 python astro.py --dynamics --forecast-tier C --validation-start-date 2028-01-01 --astrometry-csv data/astrometry/apophis.csv
+python astro.py --dynamics --forecast-tier C --validation-start-date 2028-01-01 --astrometry-csv data/astrometry/apophis.csv --radar-csv data/radar/apophis.csv
 ```
 
 This distinction matters. A reconstruction can look very close to Horizons
@@ -752,6 +781,11 @@ The dynamics run writes:
 | `table_dynamical_integrator_anchor_validation.csv` | CAD anchor comparison |
 | `table_tier_c_astrometry_residuals.csv` | Tier C retained, held-out, and rejected astrometry residual diagnostics |
 | `table_tier_c_od_covariance_forecast.csv` | Tier C state-covariance forecast envelope |
+| `table_tier_c_state_substitution_diagnostics.csv` | Horizons-cutoff-state versus fitted-state propagation localization at 0/1/7/30/90/365 days |
+| `table_tier_c_force_model_parity.csv` | Per-component acceleration comparison at the forecast cutoff |
+| `table_tier_c_encounter_validation.csv` | Separate incoming, closest-approach, outgoing, and long-post-encounter gates |
+| `table_tier_c_clone_bplane.csv` | Nonlinear Monte Carlo, line-of-variations, and range-branch b-plane coordinates |
+| `table_tier_c_radar_residuals.csv` | Separate Tier C+ range/range-rate residuals |
 | `table_covariance_gi_oi_cascade_uncertainty.csv` | Covariance and cascade uncertainty summary |
 | `fig_dynamical_integrator_distance.*` | Distance curve against Horizons |
 | `fig_dynamical_integrator_residuals.*` | Residual diagnostics |
@@ -795,46 +829,22 @@ A full Apophis run on 2026-04-29 with barycentric N-body propagation, DOP853, 1-
 
 These values are run-dependent because Horizons and SBDB are queried live. They should be reported as reproducibility notes, not as immutable constants.
 
-### Latest Tier C Gate Status
+### Tier C Gate Status
 
-A compact Apophis Tier C smoke run on 2026-07-13 used a public MPC/SPICE-backed
-astrometry bundle with 506 source observations. The quality-balanced selector
-kept 36 observations. The staged exact-model solve used analytic state,
-A1/A2/A3, iterated light-time, and aberration sensitivities; the grouped-night
-holdout and one surviving range branch passed the preforecast gates. The run
-still failed the independent forecast gates and must not be reported as
-forecast evidence:
+The last pre-mitigation smoke result is archived evidence only. It used 36 rows
+from a 506-row source bundle and failed with roughly 66 million km global RMSE
+and 2.3 million km CAD error. It does not evaluate the current long-arc
+multi-apparition selector, convention audit, square-root information solve,
+state-substitution matrix, clone b-plane, encounter decomposition, or Tier C+
+radar path.
 
-| Gate or metric | Latest value |
-|---|---:|
-| Selection gate | `accepted` |
-| Exact forecast-model polish | `accepted` |
-| Integrator consistency gate | `accepted` |
-| STM/variational OD status | `accepted_analytic_state_a1_a2_a3_light_time_aberration` |
-| Astrometry fit RMS | `0.979 arcsec` |
-| Grouped-night holdout RMS | `1.802 arcsec` |
-| Admissible branches | `1` |
-| Debias status | `accepted` |
-| Force-parameter adjustment | `not applied; <0.02% fit improvement` |
-| Force Jacobian rank / condition | `8 / 5.94e14` |
-| Astrometry preforecast gate | `accepted` |
-| Tier C forecast trust | `rejected-forecast-gates` |
-| Horizons validation RMSE | `66,099,875 km` |
-| CAD-anchor RMSE | `2,300,921 km` |
-| Nearest CAD error | `2,300,921 km` |
-| Validation samples | `98` (`365` required) |
-| Sensitivity evidence | `missing in direct smoke run` |
-
-This is a narrower and more informative failure than the archived run. The OD
-fit, held-out astrometry, exact-model consistency, observer geometry,
-ephemeris provenance, branch, and covariance gates now pass. The optical arc
-cannot identify all three non-gravitational parameters: its scaled 9-parameter
-Jacobian has rank 8 and poor conditioning, so the trial is rejected and the
-source-backed SBDB values are retained. The remaining failures are forecast
-coverage, global trajectory error, CAD error, and absent sensitivity-sweep
-evidence. This smoke run deliberately used a 10-day cadence with no encounter
-refinement, so its CAD metric is diagnostic only; it is not the required
-high-fidelity benchmark.
+The current implementation must therefore be treated as **unvalidated until a
+fresh full Apophis Tier C sensitivity suite is completed**. A successful unit
+or synthetic OD recovery test establishes code consistency, not empirical
+forecast trust. The benchmark report is the authority: every optical OD,
+holdout, branch, covariance, propagation, CAD, b-plane, encounter, and
+sensitivity gate must pass simultaneously before the trust status may become
+`accepted`.
 
 ## Scientific Limitations
 
