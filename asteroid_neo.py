@@ -6904,12 +6904,21 @@ def _fit_pre_cutoff_astrometric_state(
         second_pass_nfev = max(12, int(round(final_pass_nfev * 0.5)))
         exact_pass_nfev = max(16, min(int(fit_max_nfev), 24))
     else:
-        short_pass_nfev = min(int(fit_max_nfev), 8)
-        multi_pass_nfev = 1
-        coarse_pass_nfev = min(int(fit_max_nfev), 8)
-        final_pass_nfev = min(int(fit_max_nfev), 10)
-        second_pass_nfev = min(int(fit_max_nfev), 8)
-        exact_pass_nfev = min(int(fit_max_nfev), 12)
+        long_arc_runtime_profile = float(obs_jd[-1] - obs_jd[0]) > 365.0
+        if long_arc_runtime_profile:
+            short_pass_nfev = min(int(fit_max_nfev), 8)
+            multi_pass_nfev = 1
+            coarse_pass_nfev = min(int(fit_max_nfev), 8)
+            final_pass_nfev = min(int(fit_max_nfev), 10)
+            second_pass_nfev = min(int(fit_max_nfev), 8)
+            exact_pass_nfev = min(int(fit_max_nfev), 12)
+        else:
+            short_pass_nfev = max(10, min(int(fit_max_nfev), 24))
+            multi_pass_nfev = max(16, min(int(fit_max_nfev), 40))
+            coarse_pass_nfev = max(24, min(int(fit_max_nfev), 72))
+            final_pass_nfev = max(36, min(int(fit_max_nfev), 120))
+            second_pass_nfev = max(18, int(round(final_pass_nfev * 0.5)))
+            exact_pass_nfev = max(24, min(int(fit_max_nfev), 48))
     discovery_stage_specs = [
         ("short_arc", short_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, short_pass_nfev),
     ]

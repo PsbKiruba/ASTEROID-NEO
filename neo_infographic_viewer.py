@@ -16,8 +16,8 @@ import numpy as np
 import asteroid_neo as neo
 
 try:
-    from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-    from PySide6.QtGui import QAction, QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient
+    from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
+    from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -25,8 +25,10 @@ try:
         QFileDialog,
         QFrame,
         QGridLayout,
+        QHeaderView,
         QHBoxLayout,
         QLabel,
+        QLineEdit,
         QMainWindow,
         QMessageBox,
         QPushButton,
@@ -34,15 +36,22 @@ try:
         QSizePolicy,
         QSlider,
         QSplitter,
+        QStyle,
         QStyleFactory,
+        QTabWidget,
+        QTableWidget,
+        QTableWidgetItem,
         QToolBar,
+        QToolButton,
+        QTreeWidget,
+        QTreeWidgetItem,
         QVBoxLayout,
         QWidget,
     )
 except Exception:
     try:
-        from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal as Signal
-        from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient
+        from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, pyqtSignal as Signal
+        from PyQt6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient
         from PyQt6.QtWidgets import (
             QApplication,
             QCheckBox,
@@ -50,8 +59,10 @@ except Exception:
             QFileDialog,
             QFrame,
             QGridLayout,
+            QHeaderView,
             QHBoxLayout,
             QLabel,
+            QLineEdit,
             QMainWindow,
             QMessageBox,
             QPushButton,
@@ -59,8 +70,15 @@ except Exception:
             QSizePolicy,
             QSlider,
             QSplitter,
+            QStyle,
             QStyleFactory,
+            QTabWidget,
+            QTableWidget,
+            QTableWidgetItem,
             QToolBar,
+            QToolButton,
+            QTreeWidget,
+            QTreeWidgetItem,
             QVBoxLayout,
             QWidget,
         )
@@ -74,6 +92,11 @@ except Exception:
 
 AU_KM = 149_597_870.7
 DEFAULT_BUNDLE = Path("outputs/predictor_3x_samples")
+FIXTURE_BUNDLE = Path(__file__).resolve().parent / "tests" / "fixtures" / "dense_bundle"
+EARTH_RADIUS_KM = 6_378.137
+LUNAR_DISTANCE_KM = 384_400.0
+_SPICE_CACHE: dict[tuple[int, float, float, int, str, str], tuple[np.ndarray, np.ndarray, str]] = {}
+_SPICE_KERNELS_LOADED = False
 
 
 @dataclass(frozen=True)
@@ -101,7 +124,12 @@ class RunData:
     gi_log: np.ndarray
     oi_log: np.ndarray
     anchors: list[Anchor]
+    earth_pos_au: np.ndarray
+    sun_pos_au: np.ndarray
     earth_fixed_au: np.ndarray
+    earth_source: str
+    earth_range_consistency_km: float
+    figures: tuple[Path, ...]
     close_index: int
 
     @property
@@ -112,6 +140,19 @@ class RunData:
     def range_rate_km_s(self) -> np.ndarray:
         seconds = self.jd * 86_400.0
         return np.gradient(self.integrated_dist_au * AU_KM, seconds)
+
+    @property
+    def tier_label(self) -> str:
+        diagnostics = self.report.get("dynamics", {}).get("numerical_diagnostics", {})
+        return str(
+            diagnostics.get("forecast_tier_label")
+            or diagnostics.get("forecast_tier")
+            or self.bundle.name
+        )
+
+    @property
+    def object_name(self) -> str:
+        return str(self.report.get("object", {}).get("fullname") or "Apophis")
 
 
 def _to_float(value: Any, default: float = float("nan")) -> float:
@@ -157,6 +198,75 @@ def _load_csv_rows(path: Path) -> list[dict[str, str]]:
         raise FileNotFoundError(f"Missing required file: {path}")
     with path.open(newline="", encoding="utf-8") as fh:
         return list(csv.DictReader(fh))
+
+
+def _state_convention(report: dict[str, Any]) -> tuple[str, str] | None:
+    diagnostics = report.get("dynamics", {}).get("numerical_diagnostics", {})
+    convention = diagnostics.get("integrated_state_convention") or {}
+    frame_name = str(convention.get("state_frame") or "").strip().lower()
+    origin_name = str(convention.get("state_origin") or "").strip().lower()
+    if "ecliptic" in frame_name:
+        spice_frame = "ECLIPJ2000"
+    elif frame_name in {"j2000", "icrf", "j2000_equatorial"}:
+        spice_frame = "J2000"
+    else:
+        return None
+    if origin_name in {"ssb", "solar_system_barycenter", "solar system barycenter"}:
+        observer = "SOLAR SYSTEM BARYCENTER"
+    elif origin_name in {"sun", "heliocentric"}:
+        observer = "SUN"
+    else:
+        return None
+    return spice_frame, observer
+
+
+def _spice_earth_sun_states(
+    jd_tdb: np.ndarray,
+    report: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, str] | None:
+    """Resolve Earth and Sun in the predictor's declared frame and origin."""
+    convention = _state_convention(report)
+    if convention is None:
+        return None
+    spice_frame, observer = convention
+    key = (
+        len(jd_tdb),
+        round(float(jd_tdb[0]), 9),
+        round(float(jd_tdb[-1]), 9),
+        hash(np.asarray(jd_tdb, dtype=np.float64).tobytes()),
+        spice_frame,
+        observer,
+    )
+    if key in _SPICE_CACHE:
+        return _SPICE_CACHE[key]
+
+    kernel_root = Path(__file__).resolve().parent / "data" / "spice_kernels"
+    leapseconds = kernel_root / "naif0012.tls"
+    planetary = kernel_root / "de442s.bsp"
+    if not leapseconds.exists() or not planetary.exists():
+        return None
+    try:
+        import spiceypy as spice
+
+        global _SPICE_KERNELS_LOADED
+        if not _SPICE_KERNELS_LOADED:
+            spice.furnsh(str(leapseconds))
+            spice.furnsh(str(planetary))
+            _SPICE_KERNELS_LOADED = True
+        et = (np.asarray(jd_tdb, dtype=float) - 2_451_545.0) * 86_400.0
+        earth_state, _ = spice.spkezr("EARTH", et, spice_frame, "NONE", observer)
+        earth = np.asarray(earth_state, dtype=float)[:, :3] / AU_KM
+        if observer == "SUN":
+            sun = np.zeros_like(earth)
+        else:
+            sun_state, _ = spice.spkezr("SUN", et, spice_frame, "NONE", observer)
+            sun = np.asarray(sun_state, dtype=float)[:, :3] / AU_KM
+    except Exception:
+        return None
+    source = f"SPICE DE442s {observer} / {spice_frame} / TDB"
+    result = (earth, sun, source)
+    _SPICE_CACHE[key] = result
+    return result
 
 
 def load_run(bundle: Path) -> RunData:
@@ -227,7 +337,80 @@ def load_run(bundle: Path) -> RunData:
         close_index = int(close_anchor.nearest_index)
     else:
         close_index = int(np.argmin(integrated_dist_au))
-    earth_fixed_au = np.asarray(pos_au[close_index], dtype=float)
+
+    earth_columns = (
+        "earth_helio_x_au",
+        "earth_helio_y_au",
+        "earth_helio_z_au",
+    )
+    has_earth_columns = bool(rows) and all(
+        column in rows[0] for column in earth_columns
+    )
+    spice_states = _spice_earth_sun_states(jd, report)
+    earth_range_consistency_km = float("nan")
+    if has_earth_columns:
+        earth_pos_au = np.asarray(
+            [[_to_float(row[column]) for column in earth_columns] for row in rows],
+            dtype=float,
+        )
+        sun_pos_au = (
+            spice_states[1] if spice_states is not None else np.zeros_like(earth_pos_au)
+        )
+        earth_source = "propagated Earth ephemeris from predictor output"
+    elif spice_states is not None:
+        spice_earth, spice_sun, spice_source = spice_states
+        consistency_km = (
+            np.abs(np.linalg.norm(pos_au - spice_earth, axis=1) - integrated_dist_au)
+            * AU_KM
+        )
+        finite = np.isfinite(consistency_km)
+        earth_range_consistency_km = (
+            float(np.nanmedian(consistency_km[finite])) if np.any(finite) else float("inf")
+        )
+        close_consistency_km = float(consistency_km[close_index])
+        close_limit_km = max(
+            25.0,
+            float(integrated_dist_au[close_index]) * AU_KM * 0.01,
+        )
+        if earth_range_consistency_km <= 100.0 and close_consistency_km <= close_limit_km:
+            earth_pos_au = spice_earth
+            sun_pos_au = spice_sun
+            earth_source = (
+                f"{spice_source}; median range check "
+                f"{earth_range_consistency_km:.3f} km"
+            )
+        else:
+            spice_states = None
+    if not has_earth_columns and spice_states is None:
+        close_xy = np.asarray(pos_au[close_index, :2], dtype=float)
+        close_xy_norm = max(float(np.linalg.norm(close_xy)), 1.0e-12)
+        phase_at_close = math.atan2(close_xy[1], close_xy[0])
+        phase = phase_at_close + math.tau * (jd - jd[close_index]) / 365.256363004
+        earth_pos_au = np.column_stack(
+            [np.cos(phase), np.sin(phase), np.zeros(len(phase), dtype=float)]
+        )
+        earth_pos_au[close_index, :2] = close_xy / close_xy_norm
+        sun_pos_au = np.zeros_like(earth_pos_au)
+        earth_source = "1 au circular Earth context (output has range but no Earth XYZ)"
+    consistency_km = (
+        np.abs(np.linalg.norm(pos_au - earth_pos_au, axis=1) - integrated_dist_au)
+        * AU_KM
+    )
+    finite = np.isfinite(consistency_km)
+    if np.any(finite):
+        earth_range_consistency_km = float(np.nanmedian(consistency_km[finite]))
+    earth_fixed_au = np.asarray(earth_pos_au[close_index], dtype=float)
+
+    figure_candidates: list[Path] = sorted(bundle.glob("fig_*.png"))
+    for value in report.get("dynamics", {}).get("figures", []):
+        path = Path(str(value))
+        if not path.is_absolute():
+            direct = (Path.cwd() / path).resolve()
+            local = (bundle / path.name).resolve()
+            path = direct if direct.exists() else local
+        if path.suffix.lower() == ".png" and path.exists():
+            figure_candidates.append(path.resolve())
+    figures = tuple(dict.fromkeys(path.resolve() for path in figure_candidates))
 
     return RunData(
         bundle=bundle,
@@ -242,9 +425,71 @@ def load_run(bundle: Path) -> RunData:
         gi_log=gi_log,
         oi_log=oi_log,
         anchors=anchors,
+        earth_pos_au=earth_pos_au,
+        sun_pos_au=sun_pos_au,
         earth_fixed_au=earth_fixed_au,
+        earth_source=earth_source,
+        earth_range_consistency_km=earth_range_consistency_km,
+        figures=figures,
         close_index=close_index,
     )
+
+
+def find_default_bundle() -> Path:
+    candidates = [DEFAULT_BUNDLE, FIXTURE_BUNDLE]
+    output_root = Path(__file__).resolve().parent / "outputs"
+    if output_root.exists():
+        reports = sorted(
+            output_root.rglob("report.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        candidates[1:1] = [path.parent for path in reports]
+    for candidate in candidates:
+        resolved = candidate.expanduser().resolve()
+        if (
+            (resolved / "report.json").exists()
+            and (resolved / "table_dynamical_integrator_timeseries.csv").exists()
+        ):
+            return resolved
+    raise FileNotFoundError("No complete ASTEROID-NEO output bundle was found")
+
+
+def discover_output_bundles(root: Path, limit: int = 250) -> list[Path]:
+    root = root.expanduser().resolve()
+    if not root.exists():
+        return []
+    bundles = [
+        path.parent
+        for path in root.rglob("report.json")
+        if (path.parent / "table_dynamical_integrator_timeseries.csv").exists()
+    ]
+    bundles.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    return bundles[: max(1, int(limit))]
+
+
+def load_companion_runs(data: RunData, limit: int = 5) -> list[RunData]:
+    candidates = [
+        path
+        for path in data.bundle.parent.iterdir()
+        if path.is_dir()
+        and path.resolve() != data.bundle
+        and (path / "report.json").exists()
+        and (path / "table_dynamical_integrator_timeseries.csv").exists()
+    ]
+    candidates.sort(key=lambda path: path.name)
+    companions: list[RunData] = []
+    for path in candidates:
+        try:
+            companion = load_run(path)
+        except Exception:
+            continue
+        if companion.object_name != data.object_name:
+            continue
+        companions.append(companion)
+        if len(companions) >= max(0, int(limit)):
+            break
+    return companions
 
 
 class StatCard(QFrame):
@@ -252,6 +497,8 @@ class StatCard(QFrame):
         super().__init__()
         self.title = QLabel(title)
         self.value = QLabel(value)
+        self.title.setWordWrap(True)
+        self.value.setWordWrap(True)
         self.value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.title.setObjectName("cardTitle")
         self.value.setObjectName("cardValue")
@@ -271,7 +518,7 @@ class StatCard(QFrame):
             }}
             QLabel#cardValue {{
                 color: #f5f8ff;
-                font-size: 18px;
+                font-size: 15px;
                 font-weight: 700;
             }}
             """
@@ -289,15 +536,20 @@ class StatCard(QFrame):
 class TrajectoryCanvas(QWidget):
     indexChanged = Signal(int)
 
-    def __init__(self, data: RunData) -> None:
+    def __init__(self, data: RunData, companions: list[RunData] | None = None) -> None:
         super().__init__()
         self.data = data
+        self.companions = list(companions or [])
         self.index = 0
         self.yaw = -0.72
         self.pitch = 0.52
         self.zoom = 0.92
         self.auto_rotate = False
-        self.view_mode = "solar"
+        self.view_mode = "auto"
+        self.show_comparisons = True
+        self.show_velocity = True
+        self.show_anchors = True
+        self.show_context = True
         self.trail_points = 900
         self.max_orbit_draw_points = 1600
         self.max_trail_draw_points = 420
@@ -309,6 +561,14 @@ class TrajectoryCanvas(QWidget):
         close_start = max(0, data.close_index - 1800)
         close_end = min(len(data.pos_au) - 1, data.close_index + 1800)
         self.close_draw_idx = np.linspace(close_start, close_end, min(900, close_end - close_start + 1)).astype(int)
+        self.comparison_draw_idx = {
+            companion.bundle: np.linspace(
+                0,
+                len(companion.pos_au) - 1,
+                min(1100, len(companion.pos_au)),
+            ).astype(int)
+            for companion in self.companions
+        }
         rng = np.random.default_rng(20290413)
         self.stars = np.column_stack(
             [
@@ -353,10 +613,33 @@ class TrajectoryCanvas(QWidget):
     def set_auto_rotate(self, enabled: bool) -> None:
         self.auto_rotate = bool(enabled)
 
+    def set_show_comparisons(self, enabled: bool) -> None:
+        self.show_comparisons = bool(enabled)
+        self.update()
+
+    def set_show_velocity(self, enabled: bool) -> None:
+        self.show_velocity = bool(enabled)
+        self.update()
+
+    def set_show_anchors(self, enabled: bool) -> None:
+        self.show_anchors = bool(enabled)
+        self.update()
+
+    def set_show_context(self, enabled: bool) -> None:
+        self.show_context = bool(enabled)
+        self.update()
+
     def set_view_mode(self, mode: str) -> None:
         normalized = str(mode).strip().lower()
-        self.view_mode = "encounter" if "2029" in normalized or "encounter" in normalized else "solar"
-        self.zoom = 1.18 if self.view_mode == "encounter" else 0.92
+        if "auto" in normalized:
+            self.view_mode = "auto"
+        elif "earth-moon" in normalized:
+            self.view_mode = "earth_moon"
+        elif "2029" in normalized or "encounter" in normalized:
+            self.view_mode = "encounter"
+        else:
+            self.view_mode = "solar"
+        self.zoom = 1.18 if self._encounter_active() else 0.92
         self.update()
 
     def _tick(self) -> None:
@@ -396,11 +679,26 @@ class TrajectoryCanvas(QWidget):
         return rx @ ry
 
     def _encounter_active(self) -> bool:
-        return self.view_mode == "encounter"
+        if self.view_mode in {"encounter", "earth_moon"}:
+            return True
+        if self.view_mode != "auto":
+            return False
+        return abs(float(self.data.jd[self.index] - self.data.jd[self.data.close_index])) <= 24.0
 
     def _scene_center_radius(self) -> tuple[np.ndarray, float]:
         if self._encounter_active():
-            return np.asarray(self.data.earth_fixed_au, dtype=float), 0.026
+            close_range_au = max(
+                float(self.data.integrated_dist_au[self.data.close_index]),
+                1.0e-6,
+            )
+            if self.view_mode == "earth_moon":
+                radius = min(
+                    0.03,
+                    max(LUNAR_DISTANCE_KM / AU_KM * 1.15, close_range_au * 12.0),
+                )
+            else:
+                radius = min(0.015, max(0.0007, close_range_au * 4.5))
+            return np.asarray(self.data.earth_fixed_au, dtype=float), radius
         full_radius = max(float(np.nanmax(np.linalg.norm(self.data.pos_au, axis=1))), 1e-6)
         return np.zeros(3, dtype=float), full_radius
 
@@ -415,15 +713,49 @@ class TrajectoryCanvas(QWidget):
         y = rect.center().y() - rot[:, 1] * scale * perspective
         return np.column_stack([x, y]), rot[:, 2]
 
-    def _draw_polyline(self, painter: QPainter, points: np.ndarray, color: QColor, width: float, alpha: int = 255) -> None:
+    def _display_positions(self, run: RunData, indices: np.ndarray) -> np.ndarray:
+        """Return heliocentric positions or a fixed-anchor geocentric encounter arc."""
+        indices = np.asarray(indices, dtype=int)
+        if not self._encounter_active():
+            return run.pos_au[indices]
+        return self.data.earth_fixed_au + (
+            run.pos_au[indices] - run.earth_pos_au[indices]
+        )
+
+    def _visible_encounter_indices(self, run: RunData, indices: np.ndarray) -> np.ndarray:
+        indices = np.asarray(indices, dtype=int)
+        if not self._encounter_active() or len(indices) < 2:
+            return indices
+        relative = run.pos_au[indices] - run.earth_pos_au[indices]
+        radius = self._scene_center_radius()[1]
+        visible = np.linalg.norm(relative, axis=1) <= radius * 2.8
+        selected = indices[visible]
+        if len(selected) >= 2:
+            return selected
+        nearest = int(np.argmin(np.linalg.norm(relative, axis=1)))
+        lo = max(0, nearest - 2)
+        hi = min(len(indices), nearest + 3)
+        return indices[lo:hi]
+
+    def _draw_polyline(
+        self,
+        painter: QPainter,
+        points: np.ndarray,
+        color: QColor,
+        width: float,
+        alpha: int = 255,
+        style: Qt.PenStyle = Qt.PenStyle.SolidLine,
+    ) -> None:
         if len(points) < 2:
             return
         color = QColor(color)
         color.setAlpha(alpha)
         pen = QPen(color, width)
+        pen.setStyle(style)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         path = QPainterPath(QPointF(float(points[0, 0]), float(points[0, 1])))
         for x, y in points[1:]:
             path.lineTo(float(x), float(y))
@@ -445,23 +777,79 @@ class TrajectoryCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(14, 14, -14, -14)
         self._paint_background(painter, rect)
+        self._draw_starfield(painter, rect)
 
-        full_pts, _ = self._project(self.data.pos_au[self.full_draw_idx], rect)
+        painter.save()
+        painter.setClipRect(rect)
+
+        full_idx = self._visible_encounter_indices(self.data, self.full_draw_idx)
+        full_pts, _ = self._project(self._display_positions(self.data, full_idx), rect)
         self._draw_orbit_halo(painter, rect)
+        if self.show_context:
+            self._draw_earth_orbit(painter, rect)
+        if self.show_comparisons:
+            self._draw_comparison_paths(painter, rect)
         self._draw_polyline(painter, full_pts, QColor("#315b88"), 1.1, 112)
+        self._draw_close_corridor(painter, rect)
 
         start = max(0, self.index - self.trail_points)
         trail_idx = np.linspace(start, self.index, min(self.max_trail_draw_points, self.index - start + 1)).astype(int)
-        if len(trail_idx) > 1:
-            trail_pts, _ = self._project(self.data.pos_au[trail_idx], rect)
+        trail_idx = self._visible_encounter_indices(self.data, trail_idx)
+        if len(trail_idx) > 1 and not self._encounter_active():
+            trail_pts, _ = self._project(self._display_positions(self.data, trail_idx), rect)
             self._draw_chunked_trail(painter, trail_pts)
 
-        current_pt, _ = self._project(self.data.pos_au[[self.index]], rect)
+        current_idx = np.asarray([self.index], dtype=int)
+        current_pt, _ = self._project(self._display_positions(self.data, current_idx), rect)
         current = QPointF(float(current_pt[0, 0]), float(current_pt[0, 1]))
-        self._draw_sun(painter, rect)
-        self._draw_anchors(painter, rect)
+        if self.show_context:
+            self._draw_sun(painter, rect)
+            self._draw_earth(painter, rect)
+        if self.show_anchors:
+            self._draw_anchors(painter, rect)
+        if self.show_velocity:
+            self._draw_velocity_vector(painter, rect)
         self._draw_current_body(painter, current)
+        if self._encounter_active():
+            self._draw_scale_bar(painter, rect)
+        painter.restore()
         self._draw_hud(painter, rect)
+
+    def _draw_earth_orbit(self, painter: QPainter, rect: QRectF) -> None:
+        if self._encounter_active():
+            return
+        sample = np.linspace(
+            0,
+            len(self.data.earth_pos_au) - 1,
+            min(720, len(self.data.earth_pos_au)),
+        ).astype(int)
+        points, _ = self._project(self.data.earth_pos_au[sample], rect)
+        self._draw_polyline(painter, points, QColor("#3da9fc"), 1.0, 86)
+
+    def _draw_comparison_paths(self, painter: QPainter, rect: QRectF) -> None:
+        colors = [QColor("#ffcc66"), QColor("#ff7b93"), QColor("#96f7a6"), QColor("#d8a2ff"), QColor("#f4a261")]
+        for companion, color in zip(self.companions, colors):
+            indices = self._visible_encounter_indices(
+                companion, self.comparison_draw_idx[companion.bundle]
+            )
+            points, _ = self._project(
+                self._display_positions(companion, indices), rect
+            )
+            self._draw_polyline(
+                painter,
+                points,
+                color,
+                1.45,
+                190,
+                Qt.PenStyle.DashLine,
+            )
+            nearest = int(np.argmin(np.abs(companion.jd - self.data.jd[self.index])))
+            marker, _ = self._project(
+                self._display_positions(companion, np.asarray([nearest])), rect
+            )
+            painter.setPen(QPen(color, 1.0))
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(float(marker[0, 0]), float(marker[0, 1])), 3.5, 3.5)
 
     def _paint_background(self, painter: QPainter, rect: QRectF) -> None:
         gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
@@ -501,20 +889,73 @@ class TrajectoryCanvas(QWidget):
         painter.drawEllipse(center, rect.width() * 0.42, rect.height() * 0.36)
 
     def _draw_close_corridor(self, painter: QPainter, rect: QRectF) -> None:
-        corridor_pts, _ = self._project(self.data.pos_au[self.close_draw_idx], rect)
+        indices = self._visible_encounter_indices(self.data, self.close_draw_idx)
         active = self._encounter_active()
-        self._draw_polyline(painter, corridor_pts, QColor("#7df9ff"), 7.0 if active else 2.4, 150 if active else 42)
-        self._draw_polyline(painter, corridor_pts, QColor("#fff3b0"), 1.8 if active else 0.9, 210 if active else 64)
-        if not active:
+        if len(indices) < 2:
             return
-        for idx in np.linspace(0, len(corridor_pts) - 1, 18).astype(int):
-            point = QPointF(float(corridor_pts[idx, 0]), float(corridor_pts[idx, 1]))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(125, 249, 255, 34))
-            painter.drawEllipse(point, 10, 10)
+        if not active:
+            corridor_pts, _ = self._project(
+                self._display_positions(self.data, indices), rect
+            )
+            self._draw_polyline(painter, corridor_pts, QColor("#7df9ff"), 1.6, 92)
+            return
+        incoming = indices[indices <= self.data.close_index]
+        outgoing = indices[indices >= self.data.close_index]
+        if len(incoming) >= 2:
+            points, _ = self._project(
+                self._display_positions(self.data, incoming), rect
+            )
+            self._draw_polyline(painter, points, QColor("#4fd1c5"), 3.0, 230)
+        if len(outgoing) >= 2:
+            points, _ = self._project(
+                self._display_positions(self.data, outgoing), rect
+            )
+            self._draw_polyline(painter, points, QColor("#ff7b93"), 3.0, 230)
+
+    def _pixels_per_au(self, rect: QRectF, point: np.ndarray) -> float:
+        delta = 1.0e-5
+        basis = np.asarray(
+            [
+                point,
+                point + np.asarray([delta, 0.0, 0.0]),
+                point + np.asarray([0.0, delta, 0.0]),
+                point + np.asarray([0.0, 0.0, delta]),
+            ],
+            dtype=float,
+        )
+        projected, _ = self._project(basis, rect)
+        scales = np.linalg.norm(projected[1:] - projected[0], axis=1) / delta
+        finite = scales[np.isfinite(scales) & (scales > 0.0)]
+        return float(np.nanmedian(finite)) if len(finite) else 1.0
 
     def _draw_sun(self, painter: QPainter, rect: QRectF) -> None:
-        sun_pt, _ = self._project(np.asarray([[0.0, 0.0, 0.0]], dtype=float), rect)
+        if self._encounter_active():
+            vector = self.data.sun_pos_au[self.index] - self.data.earth_pos_au[self.index]
+            rotated = vector @ self._rotation_matrix().T
+            direction = np.asarray([rotated[0], -rotated[1]], dtype=float)
+            norm = max(float(np.linalg.norm(direction)), 1.0e-12)
+            direction /= norm
+            origin = QPointF(rect.right() - 74.0, rect.top() + 84.0)
+            endpoint = QPointF(
+                origin.x() + float(direction[0]) * 28.0,
+                origin.y() + float(direction[1]) * 28.0,
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(255, 209, 102, 100), 1.0))
+            painter.drawEllipse(origin, 34.0, 34.0)
+            painter.setPen(QPen(QColor("#ffd166"), 2.0))
+            painter.drawLine(origin, endpoint)
+            dx = endpoint.x() - origin.x()
+            dy = endpoint.y() - origin.y()
+            length = max(math.hypot(dx, dy), 1.0)
+            ux, uy = dx / length, dy / length
+            painter.drawLine(endpoint, QPointF(endpoint.x() - 9 * ux - 4 * uy, endpoint.y() - 9 * uy + 4 * ux))
+            painter.drawLine(endpoint, QPointF(endpoint.x() - 9 * ux + 4 * uy, endpoint.y() - 9 * uy - 4 * ux))
+            painter.setFont(QFont("Helvetica Neue", 8, QFont.Weight.DemiBold))
+            painter.drawText(origin + QPointF(-43, 51), "Sun direction")
+            return
+        sun_state = self.data.sun_pos_au[self.index]
+        sun_pt, _ = self._project(np.asarray([sun_state], dtype=float), rect)
         sun = QPointF(float(sun_pt[0, 0]), float(sun_pt[0, 1]))
         grad = QRadialGradient(sun, 28)
         grad.setColorAt(0.0, QColor("#fff2a4"))
@@ -527,53 +968,160 @@ class TrajectoryCanvas(QWidget):
         painter.drawEllipse(sun, 6, 6)
 
     def _draw_earth(self, painter: QPainter, rect: QRectF) -> None:
-        earth_pt, _ = self._project(np.asarray([self.data.earth_fixed_au], dtype=float), rect)
+        earth_state = (
+            self.data.earth_fixed_au
+            if self._encounter_active()
+            else self.data.earth_pos_au[self.index]
+        )
+        earth_pt, _ = self._project(np.asarray([earth_state], dtype=float), rect)
         earth = QPointF(float(earth_pt[0, 0]), float(earth_pt[0, 1]))
         active = self._encounter_active()
-        radius = 14.0 if active else 8.0
-        halo = QRadialGradient(earth, radius * 4.0)
-        halo.setColorAt(0.0, QColor(113, 211, 255, 118 if active else 64))
-        halo.setColorAt(0.35, QColor(64, 132, 255, 40 if active else 18))
+        pixels_per_au = self._pixels_per_au(rect, np.asarray(earth_state, dtype=float))
+        physical_radius = pixels_per_au * EARTH_RADIUS_KM / AU_KM
+        radius = max(5.5, min(18.0, physical_radius)) if active else 8.0
+        halo = QRadialGradient(earth, radius * 2.1)
+        halo.setColorAt(0.0, QColor(113, 211, 255, 82 if active else 64))
+        halo.setColorAt(0.55, QColor(64, 132, 255, 24 if active else 18))
         halo.setColorAt(1.0, QColor(64, 132, 255, 0))
         painter.setBrush(QBrush(halo))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(earth, radius * 4.0, radius * 4.0)
-        painter.setBrush(QColor("#3da9fc"))
-        painter.setPen(QPen(QColor("#d9f2ff"), 1.2))
+        painter.drawEllipse(earth, radius * 2.2, radius * 2.2)
+
+        sun_vector = self.data.sun_pos_au[self.index] - self.data.earth_pos_au[self.index]
+        rotated_sun = sun_vector @ self._rotation_matrix().T
+        light = np.asarray([rotated_sun[0], -rotated_sun[1]], dtype=float)
+        light /= max(float(np.linalg.norm(light)), 1.0e-12)
+        globe = QLinearGradient(
+            QPointF(earth.x() + float(light[0]) * radius, earth.y() + float(light[1]) * radius),
+            QPointF(earth.x() - float(light[0]) * radius, earth.y() - float(light[1]) * radius),
+        )
+        globe.setColorAt(0.0, QColor("#b9efff"))
+        globe.setColorAt(0.28, QColor("#2389c9"))
+        globe.setColorAt(0.72, QColor("#0c4776"))
+        globe.setColorAt(1.0, QColor("#04182b"))
+        painter.setBrush(QBrush(globe))
+        painter.setPen(QPen(QColor("#d9f2ff"), 1.0))
         painter.drawEllipse(earth, radius, radius)
-        for i, (ring, color) in enumerate([(42.0, "#7df9ff"), (86.0, "#5fb3ff"), (138.0, "#fff3b0")]):
-            alpha = int((78 if active else 20) / (i + 1))
+
+        if radius >= 7.0:
+            painter.save()
+            globe_clip = QPainterPath()
+            globe_clip.addEllipse(earth, radius, radius)
+            painter.setClipPath(globe_clip)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(88, 177, 112, 180))
+            continent_a = QPolygonF(
+                [
+                    earth + QPointF(-0.72 * radius, -0.18 * radius),
+                    earth + QPointF(-0.30 * radius, -0.62 * radius),
+                    earth + QPointF(0.02 * radius, -0.34 * radius),
+                    earth + QPointF(-0.15 * radius, 0.04 * radius),
+                    earth + QPointF(-0.46 * radius, 0.35 * radius),
+                ]
+            )
+            continent_b = QPolygonF(
+                [
+                    earth + QPointF(0.18 * radius, -0.08 * radius),
+                    earth + QPointF(0.62 * radius, -0.28 * radius),
+                    earth + QPointF(0.76 * radius, 0.10 * radius),
+                    earth + QPointF(0.34 * radius, 0.52 * radius),
+                    earth + QPointF(0.06 * radius, 0.24 * radius),
+                ]
+            )
+            painter.drawPolygon(continent_a)
+            painter.drawPolygon(continent_b)
+            painter.restore()
+
+        if active:
+            pixels_per_km = pixels_per_au / AU_KM
+            scale_rings = [
+                (42_164.0, "#4fd1c5", "GEO radius 42,164 km"),
+                (LUNAR_DISTANCE_KM, "#9fb3c8", "Moon distance 384,400 km"),
+            ]
+        else:
+            scale_rings = []
+        for ring_km, color, label in scale_rings:
+            ring = ring_km * pixels_per_km
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(color).lighter(105), 1.1 if active else 0.8))
-            pen_color = painter.pen().color()
-            pen_color.setAlpha(alpha)
-            pen = painter.pen()
-            pen.setColor(pen_color)
-            pen.setStyle(Qt.PenStyle.DashLine if i == 2 else Qt.PenStyle.SolidLine)
-            painter.setPen(pen)
-            painter.drawEllipse(earth, ring * (1.65 if active else 0.75), ring * (0.95 if active else 0.42))
+            ring_color = QColor(color)
+            ring_color.setAlpha(120 if ring_km < 100_000.0 else 78)
+            painter.setPen(QPen(ring_color, 1.0, Qt.PenStyle.DashLine))
+            painter.drawEllipse(earth, ring, ring)
+            label_point = earth + QPointF(
+                ring * 0.72 + 6.0,
+                ring * (0.69 if ring_km < 100_000.0 else -0.69),
+            )
+            if rect.adjusted(8, 8, -8, -8).contains(label_point):
+                painter.setPen(QColor(210, 226, 241, 155))
+                painter.setFont(QFont("Helvetica Neue", 7, QFont.Weight.DemiBold))
+                painter.drawText(label_point, label)
         painter.setPen(QPen(QColor("#d9f2ff"), 1))
         painter.setFont(QFont("Helvetica Neue", 9, QFont.Weight.DemiBold))
-        painter.drawText(earth + QPointF(12, -10), "Earth fixed")
-        if active:
-            painter.setPen(QColor(235, 245, 255, 145))
-            painter.setFont(QFont("Helvetica Neue", 8, QFont.Weight.DemiBold))
-            painter.drawText(earth + QPointF(22, 20), "encounter rings")
+        painter.drawText(
+            earth + QPointF(radius + 7.0, radius + 16.0),
+            "Earth encounter anchor" if active else "Earth reference",
+        )
 
     def _draw_current_body(self, painter: QPainter, point: QPointF) -> None:
-        grad = QRadialGradient(point, 28)
-        grad.setColorAt(0.0, QColor("#ffffff"))
-        grad.setColorAt(0.22, QColor("#7df9ff"))
-        grad.setColorAt(1.0, QColor(125, 249, 255, 0))
+        grad = QRadialGradient(point, 15)
+        grad.setColorAt(0.0, QColor(255, 225, 170, 110))
+        grad.setColorAt(0.35, QColor(255, 180, 104, 36))
+        grad.setColorAt(1.0, QColor(255, 180, 104, 0))
         painter.setBrush(QBrush(grad))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(point, 34, 34)
-        painter.setBrush(QColor("#eaffff"))
-        painter.drawEllipse(point, 5.5, 5.5)
+        painter.drawEllipse(point, 16, 16)
+        angle = self.index * 0.021
+        radii = [7.0, 5.6, 6.7, 5.2, 6.4, 5.5, 6.8, 5.4]
+        vertices = [
+            point
+            + QPointF(
+                math.cos(angle + i * math.tau / len(radii)) * radius,
+                math.sin(angle + i * math.tau / len(radii)) * radius,
+            )
+            for i, radius in enumerate(radii)
+        ]
+        rock = QLinearGradient(point + QPointF(-7, -7), point + QPointF(7, 7))
+        rock.setColorAt(0.0, QColor("#f2d0a4"))
+        rock.setColorAt(0.45, QColor("#9a6d4b"))
+        rock.setColorAt(1.0, QColor("#39271f"))
+        painter.setBrush(QBrush(rock))
+        painter.setPen(QPen(QColor("#ffe0b5"), 0.9))
+        painter.drawPolygon(QPolygonF(vertices))
+
+    def _draw_scale_bar(self, painter: QPainter, rect: QRectF) -> None:
+        pixels_per_au = self._pixels_per_au(rect, self.data.earth_fixed_au)
+        pixels_per_km = pixels_per_au / AU_KM
+        target_km = rect.width() * 0.13 / max(pixels_per_km, 1.0e-12)
+        exponent = 10.0 ** math.floor(math.log10(max(target_km, 1.0)))
+        fraction = target_km / exponent
+        nice_fraction = 1.0 if fraction < 1.5 else 2.0 if fraction < 3.5 else 5.0
+        distance_km = nice_fraction * exponent
+        width = distance_km * pixels_per_km
+        right = rect.right() - 24.0
+        y = rect.bottom() - 47.0
+        left = right - width
+        painter.setPen(QPen(QColor(224, 235, 246, 190), 1.4))
+        painter.drawLine(QPointF(left, y), QPointF(right, y))
+        painter.drawLine(QPointF(left, y - 5), QPointF(left, y + 5))
+        painter.drawLine(QPointF(right, y - 5), QPointF(right, y + 5))
+        painter.setFont(QFont("Helvetica Neue", 8, QFont.Weight.DemiBold))
+        painter.drawText(
+            QRectF(left, y - 22, width, 16),
+            Qt.AlignmentFlag.AlignCenter,
+            f"{distance_km:,.0f} km",
+        )
 
     def _draw_velocity_vector(self, painter: QPainter, rect: QRectF) -> None:
-        p0 = np.asarray(self.data.pos_au[self.index], dtype=float)
+        p0 = self._display_positions(
+            self.data, np.asarray([self.index], dtype=int)
+        )[0]
         v = np.asarray(self.data.vel_au_d[self.index], dtype=float)
+        if self._encounter_active() and len(self.data.earth_pos_au) > 2:
+            lo = max(0, self.index - 1)
+            hi = min(len(self.data.jd) - 1, self.index + 1)
+            dt = max(float(self.data.jd[hi] - self.data.jd[lo]), 1.0e-12)
+            earth_velocity = (self.data.earth_pos_au[hi] - self.data.earth_pos_au[lo]) / dt
+            v = v - earth_velocity
         v_norm = max(float(np.linalg.norm(v)), 1e-12)
         direction = v / v_norm
         scene_radius = self._scene_center_radius()[1]
@@ -592,7 +1140,12 @@ class TrajectoryCanvas(QWidget):
         painter.drawLine(b, left)
         painter.drawLine(b, right)
         painter.setFont(QFont("Helvetica Neue", 8, QFont.Weight.DemiBold))
-        painter.drawText(b + QPointF(7, -7), f"v {float(self.data.speed_km_s[self.index]):.2f} km/s")
+        display_speed = (
+            float(np.linalg.norm(v)) * AU_KM / 86400.0
+            if self._encounter_active()
+            else float(self.data.speed_km_s[self.index])
+        )
+        painter.drawText(b + QPointF(7, -7), f"v {display_speed:.2f} km/s")
 
     def _draw_probe_particles(self, painter: QPainter, trail_idx: np.ndarray, rect: QRectF) -> None:
         if len(trail_idx) < 8:
@@ -610,10 +1163,16 @@ class TrajectoryCanvas(QWidget):
     def _draw_anchors(self, painter: QPainter, rect: QRectF) -> None:
         if not self.data.anchors:
             return
-        positions = self.data.pos_au[[anchor.nearest_index for anchor in self.data.anchors]]
+        anchor_indices = np.asarray(
+            [anchor.nearest_index for anchor in self.data.anchors], dtype=int
+        )
+        positions = self._display_positions(self.data, anchor_indices)
         pts, _ = self._project(positions, rect)
         painter.setFont(QFont("Helvetica Neue", 9, QFont.Weight.DemiBold))
+        labelled_dates: set[str] = set()
         for anchor, (x, y) in zip(self.data.anchors, pts):
+            if not rect.adjusted(-8, -8, 8, 8).contains(QPointF(float(x), float(y))):
+                continue
             point = QPointF(float(x), float(y))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 204, 102, 36))
@@ -621,13 +1180,19 @@ class TrajectoryCanvas(QWidget):
             painter.setPen(QPen(QColor("#050814"), 3))
             painter.setBrush(QColor("#ffcc66"))
             painter.drawEllipse(point, 6.5, 6.5)
-            painter.setPen(QPen(QColor("#ffdf8b"), 1))
-            painter.drawText(point + QPointF(9, -8), _short_date(anchor.label))
+            label = _short_date(anchor.label)
+            if label not in labelled_dates:
+                painter.setPen(QPen(QColor("#ffdf8b"), 1))
+                painter.drawText(point + QPointF(-112, -10), label)
+                labelled_dates.add(label)
 
     def _draw_hud(self, painter: QPainter, rect: QRectF) -> None:
         painter.setPen(QColor(230, 242, 255, 220))
         painter.setFont(QFont("Helvetica Neue", 13, QFont.Weight.Bold))
-        painter.drawText(QRectF(rect.left() + 16, rect.top() + 14, 520, 28), "Apophis Dynamics Infographic")
+        painter.drawText(
+            QRectF(rect.left() + 16, rect.top() + 14, 640, 28),
+            f"{self.data.object_name} Orbital Dynamics",
+        )
         painter.setFont(QFont("Helvetica Neue", 10))
         painter.setPen(QColor(190, 216, 242, 190))
         painter.drawText(
@@ -640,8 +1205,49 @@ class TrajectoryCanvas(QWidget):
             days = float(self.data.jd[self.index] - self.data.jd[self.data.close_index])
             painter.drawText(
                 QRectF(rect.left() + 16, rect.top() + 70, 780, 24),
-                f"2029 encounter frame  |  T{days:+.2f} d  |  fixed Earth-centered scale",
+                (
+                    f"{'Earth-Moon context' if self.view_mode == 'earth_moon' else '2029 GEO-scale encounter'}"
+                    f"  |  T{days:+.2f} d  |  fixed Earth-centered scale"
+                ),
             )
+            range_km = float(self.data.integrated_dist_au[self.index] * AU_KM)
+            range_rate = float(self.data.range_rate_km_s[self.index])
+            painter.setPen(QColor(226, 237, 247, 205))
+            painter.setFont(QFont("Helvetica Neue", 9, QFont.Weight.DemiBold))
+            painter.drawText(
+                QRectF(rect.left() + 16, rect.top() + 94, 900, 22),
+                (
+                    f"Range {range_km:,.0f} km  |  {range_km / EARTH_RADIUS_KM:.2f} Earth radii"
+                    f"  |  {range_km / LUNAR_DISTANCE_KM:.3f} lunar distances"
+                    f"  |  range rate {range_rate:+.2f} km/s"
+                ),
+            )
+            painter.setPen(QColor(180, 199, 218, 165))
+            painter.setFont(QFont("Helvetica Neue", 8))
+            painter.drawText(
+                QRectF(rect.left() + 16, rect.top() + 116, 900, 20),
+                "Earth, GEO and lunar-distance rings use one distance scale; asteroid marker is enlarged.",
+            )
+        if self.show_comparisons and self.companions:
+            colors = ["#ffcc66", "#ff7b93", "#96f7a6", "#d8a2ff", "#f4a261"]
+            y = rect.bottom() - 18.0
+            x = rect.left() + 18.0
+            painter.setFont(QFont("Helvetica Neue", 8, QFont.Weight.DemiBold))
+            painter.setPen(QPen(QColor("#4fd1c5"), 3.0))
+            painter.drawLine(QPointF(x, y), QPointF(x + 9.0, y))
+            painter.setPen(QPen(QColor("#ff7b93"), 3.0))
+            painter.drawLine(QPointF(x + 9.0, y), QPointF(x + 18.0, y))
+            painter.setPen(QColor(220, 233, 247, 205))
+            current_label = self.data.tier_label.replace("Tier ", "")
+            painter.drawText(QPointF(x + 24.0, y + 4.0), current_label[:34])
+            x += 24.0 + min(230.0, max(104.0, len(current_label) * 5.4))
+            for companion, color in zip(self.companions, colors):
+                painter.setPen(QPen(QColor(color), 3.0))
+                painter.drawLine(QPointF(x, y), QPointF(x + 18.0, y))
+                painter.setPen(QColor(220, 233, 247, 205))
+                label = companion.tier_label.replace("Tier ", "")
+                painter.drawText(QPointF(x + 24.0, y + 4.0), label[:28])
+                x += 24.0 + min(190.0, 7.0 * len(label))
 
 
 class Sparkline(QWidget):
@@ -727,7 +1333,7 @@ class CloseApproachDashboard(QWidget):
         if int(np.count_nonzero(self.geom_window)) < 4:
             self.geom_window = self.window
         self.range_rate = data.range_rate_km_s
-        self.geo_re = (data.pos_au - data.earth_fixed_au) * AU_KM / self.earth_radius_km
+        self.geo_re = (data.pos_au - data.earth_pos_au) * AU_KM / self.earth_radius_km
         self.setMinimumHeight(400)
 
     def set_index(self, index: int) -> None:
@@ -886,6 +1492,7 @@ class CloseApproachDashboard(QWidget):
         pen.setStyle(style)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
     def paintEvent(self, event: Any) -> None:
@@ -961,6 +1568,8 @@ class CloseApproachDashboard(QWidget):
         lim = max(float(np.nanmax(np.abs(geom))) * 1.08, self.lunar_distance_km / self.earth_radius_km * 1.08, 10.0)
         x = rect.center().x() + geom[:, 0] / lim * rect.width() * 0.46
         y = rect.center().y() - geom[:, 1] / lim * rect.height() * 0.46
+        painter.save()
+        painter.setClipRect(rect)
         self._draw_path(painter, x, y, QColor("#29495a"), 2.0)
         painter.setBrush(QColor(93, 178, 242, 120))
         painter.setPen(QPen(QColor("#2a9df4"), 1.0))
@@ -969,13 +1578,16 @@ class CloseApproachDashboard(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor("#8a8a8a"), 1.2, Qt.PenStyle.DashLine))
         painter.drawEllipse(rect.center(), moon_r, moon_r)
-        self._draw_axis_text(painter, rect, "Geocentric X (Earth radii)", "Geocentric Y", -lim, lim)
-        current = (self.data.pos_au[self.index] - self.data.earth_fixed_au) * AU_KM / self.earth_radius_km
+        current = (
+            self.data.pos_au[self.index] - self.data.earth_pos_au[self.index]
+        ) * AU_KM / self.earth_radius_km
         cx = rect.center().x() + float(current[0]) / lim * rect.width() * 0.46
         cy = rect.center().y() - float(current[1]) / lim * rect.height() * 0.46
         painter.setBrush(QColor("#d1495b"))
         painter.setPen(QPen(QColor("#111111"), 1.2))
         painter.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+        painter.restore()
+        self._draw_axis_text(painter, rect, "Geocentric X (Earth radii)", "Geocentric Y", -lim, lim)
 
     def _draw_residual_panel(self, painter: QPainter, rect: QRectF) -> None:
         self._draw_frame(painter, rect, "Prediction Residual, Focused", "D")
@@ -1031,6 +1643,201 @@ class CloseApproachDashboard(QWidget):
             self._draw_value_badge(painter, rect, f"{current_residual:+,.0f} km{suffix}", color)
 
 
+class FigureTile(QFrame):
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path.resolve()
+        self.setObjectName("figureTile")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        preview = QLabel()
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setMinimumSize(360, 220)
+        preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        pixmap = QPixmap(str(self.path))
+        if pixmap.isNull():
+            preview.setText("Preview unavailable")
+        else:
+            preview.setPixmap(
+                pixmap.scaled(
+                    720,
+                    410,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        title = QLabel(self.path.stem.replace("fig_", "").replace("_", " ").title())
+        title.setObjectName("figureTitle")
+        title.setWordWrap(True)
+        open_button = QToolButton()
+        open_button.setToolTip("Open full-resolution figure")
+        open_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
+        open_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path)))
+        )
+        footer = QHBoxLayout()
+        footer.addWidget(title, 1)
+        footer.addWidget(open_button)
+        layout.addWidget(preview, 1)
+        layout.addLayout(footer)
+
+
+class FigureGallery(QWidget):
+    def __init__(self, data: RunData) -> None:
+        super().__init__()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        heading = QLabel(f"Generated Figures  |  {len(data.figures)} available")
+        heading.setObjectName("panelTitle")
+        root.addWidget(heading)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        if data.figures:
+            priority = {
+                "fig_public_close_approach_dashboard.png": 0,
+                "fig_dynamical_integrator_3d_trajectory.png": 1,
+                "fig_dynamical_integrator_close_approach_zoom.png": 2,
+                "fig_dynamical_integrator_residuals.png": 3,
+                "fig_public_force_budget.png": 4,
+                "fig_public_hypothesis_diagnostics.png": 5,
+            }
+            figures = sorted(
+                data.figures,
+                key=lambda path: (priority.get(path.name, 50), path.name),
+            )
+            for index, path in enumerate(figures):
+                grid.addWidget(FigureTile(path), index // 2, index % 2)
+        else:
+            empty = QLabel("This bundle contains validated tables but no generated PNG figures.")
+            empty.setObjectName("emptyState")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(empty, 0, 0, 1, 2)
+        grid.setRowStretch(grid.rowCount(), 1)
+        scroll.setWidget(content)
+        root.addWidget(scroll, 1)
+
+
+class OutputExplorer(QWidget):
+    def __init__(self, data: RunData) -> None:
+        super().__init__()
+        self.data = data
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        self.tabs = QTabWidget()
+        self.table = QTableWidget()
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        table_page = QWidget()
+        table_layout = QVBoxLayout(table_page)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter epochs or values")
+        self.filter_edit.textChanged.connect(self._filter_rows)
+        table_layout.addWidget(self.filter_edit)
+        table_layout.addWidget(self.table, 1)
+        self.tabs.addTab(table_page, "Time Series")
+
+        self.report_tree = QTreeWidget()
+        self.report_tree.setHeaderLabels(["Field", "Value"])
+        self.report_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.report_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tabs.addTab(self.report_tree, "Validated Report")
+
+        artifacts = QTreeWidget()
+        artifacts.setHeaderLabels(["Artifact", "Path"])
+        artifacts.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        artifacts.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for path in sorted(data.bundle.iterdir(), key=lambda item: item.name):
+            if path.is_file():
+                item = QTreeWidgetItem([path.name, str(path)])
+                item.setData(0, Qt.ItemDataRole.UserRole, str(path))
+                artifacts.addTopLevelItem(item)
+        artifacts.itemDoubleClicked.connect(self._open_artifact)
+        self.tabs.addTab(artifacts, "Artifacts")
+        root.addWidget(self.tabs, 1)
+        self._populate_table()
+        self._populate_report_tree()
+
+    def _populate_table(self) -> None:
+        headers = ["Epoch", "Range km", "Horizons km", "Residual km", "Speed km/s", "Range rate km/s", "GI log10", "OI log10"]
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        max_rows = 2500
+        indices = np.linspace(
+            0,
+            len(self.data.jd) - 1,
+            min(max_rows, len(self.data.jd)),
+        ).astype(int)
+        self.table.setRowCount(len(indices))
+        rates = self.data.range_rate_km_s
+        for row_index, source_index in enumerate(indices):
+            values = [
+                _short_date(self.data.calendar[source_index]),
+                f"{self.data.integrated_dist_au[source_index] * AU_KM:.6f}",
+                f"{self.data.horizons_dist_au[source_index] * AU_KM:.6f}",
+                f"{self.data.residual_km[source_index]:.6f}",
+                f"{self.data.speed_km_s[source_index]:.9f}",
+                f"{rates[source_index]:.9f}",
+                f"{self.data.gi_log[source_index]:.9f}",
+                f"{self.data.oi_log[source_index]:.9f}",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column > 0:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row_index, column, item)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        for column in range(1, len(headers)):
+            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+
+    def _populate_report_tree(self) -> None:
+        def add_value(parent: QTreeWidgetItem | QTreeWidget, key: str, value: Any) -> None:
+            if isinstance(value, dict):
+                item = QTreeWidgetItem([str(key), ""])
+                parent.addChild(item) if isinstance(parent, QTreeWidgetItem) else parent.addTopLevelItem(item)
+                for child_key, child_value in value.items():
+                    add_value(item, str(child_key), child_value)
+            elif isinstance(value, list):
+                summary = f"{len(value)} items"
+                item = QTreeWidgetItem([str(key), summary])
+                parent.addChild(item) if isinstance(parent, QTreeWidgetItem) else parent.addTopLevelItem(item)
+                for index, child_value in enumerate(value[:200]):
+                    add_value(item, f"[{index}]", child_value)
+            else:
+                item = QTreeWidgetItem([str(key), str(value)])
+                parent.addChild(item) if isinstance(parent, QTreeWidgetItem) else parent.addTopLevelItem(item)
+
+        for key, value in self.data.report.items():
+            add_value(self.report_tree, str(key), value)
+
+    def _filter_rows(self, text: str) -> None:
+        query = text.strip().lower()
+        for row in range(self.table.rowCount()):
+            visible = not query or any(
+                query in (self.table.item(row, column).text().lower() if self.table.item(row, column) else "")
+                for column in range(self.table.columnCount())
+            )
+            self.table.setRowHidden(row, not visible)
+
+    def _open_artifact(self, item: QTreeWidgetItem, column: int) -> None:
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+
 class DetailPanel(QWidget):
     def __init__(self, data: RunData) -> None:
         super().__init__()
@@ -1047,6 +1854,10 @@ class DetailPanel(QWidget):
         refresh_text = "none" if refresh_count <= 0 else f"{refresh_count} / {refresh_days:g} d"
         protocol = str(nd.get("forecast_protocol", "n/a")).replace("_", " ")
         future_use = str(nd.get("future_object_state_use", "n/a")).replace("_", " ")
+        hypothesis_role = str(nd.get("hypothesis_layer_role", "diagnostic only")).replace("_", " ")
+        tier_c_status = str(
+            nd.get("tier_c_trust_status", nd.get("od_preforecast_gate_status", "n/a"))
+        ).replace("_", " ")
         holdout_samples = int(float(nd.get("validation_sample_count", dyn.get("n_samples", len(data.jd))) or 0))
         cad_anchor_rmse = nd.get("cad_anchor_integrated_rmse_km", dyn.get("validation_rmse_km", float("nan")))
         branch_status = str(nd.get("astrometry_branch_ambiguity_status", "n/a")).replace("_", " ")
@@ -1061,6 +1872,8 @@ class DetailPanel(QWidget):
             "protocol": StatCard("Forecast Protocol", protocol, "#f7d6e0"),
             "refresh": StatCard("State Refresh", refresh_text, "#ffb703"),
             "future_use": StatCard("Future States", future_use, "#a3cef1"),
+            "hypothesis": StatCard("PDF Layer", hypothesis_role, "#ffe8a3"),
+            "tier_c_status": StatCard("Tier C Trust", tier_c_status, "#ff7b93"),
             "val_rmse": StatCard("Validation RMSE", _fmt_km(float(dyn.get("validation_rmse_km", float("nan")))), "#a8dadc"),
             "cad_error": StatCard("Nearest CAD Error", _fmt_km(float(dyn.get("cad_validation_error_km", float("nan")))), "#7df9ff"),
             "cad_rmse": StatCard("CAD Anchor RMSE", _fmt_km(float(cad_anchor_rmse)), "#b8f2e6"),
@@ -1068,9 +1881,9 @@ class DetailPanel(QWidget):
             "branch_status": StatCard("Branch Stability", branch_status, "#f7d6e0"),
             "branch_spread": StatCard("Branch Spread", branch_spread, "#ffb703"),
             "branch_velocity": StatCard("Branch Drift", branch_velocity_text, "#e9c46a"),
-            "global_gate": StatCard("Global ML Gate", _fmt_gate(nd.get("global_residual_gate_accepted")), "#f4a261"),
-            "local_gate": StatCard("Local ML Gate", _fmt_gate(nd.get("local_gate_accepted")), "#e9c46a"),
-            "tf_gate": StatCard("CAD Recon Gate", _fmt_gate(nd.get("tensorflow_continuous_anchor_gate_accepted")), "#d8a2ff"),
+            "global_gate": StatCard("Global Forecast Gate", _fmt_gate(nd.get("global_residual_gate_accepted")), "#f4a261"),
+            "local_gate": StatCard("Local Sample Gate", _fmt_gate(nd.get("local_gate_accepted")), "#e9c46a"),
+            "tf_gate": StatCard("CAD Reconstruction Gate", _fmt_gate(nd.get("tensorflow_continuous_anchor_gate_accepted")), "#d8a2ff"),
             "samples": StatCard("Samples", f"{int(dyn.get('n_samples', len(data.jd))):,}", "#96f7a6"),
             "holdout": StatCard("Holdout Samples", f"{holdout_samples:,}", "#d0f4de"),
         }
@@ -1088,6 +1901,7 @@ class DetailPanel(QWidget):
             "solar_gr": StatCard("Solar GR Accel", f"{float(nd.get('solar_gr_acceleration_au_d2_median', float('nan'))):.3e} au/d2", "#e76f51"),
             "nongrav": StatCard("A1/A2 Accel", f"{float(nd.get('standard_nongrav_acceleration_au_d2_median', float('nan'))):.3e} au/d2", "#2a9d8f"),
             "frame": StatCard("Dynamics Frame", str(nd.get("dynamics_frame", "n/a")), "#bde0fe"),
+            "earth": StatCard("Earth Geometry", data.earth_source, "#3da9fc"),
         }
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
@@ -1138,26 +1952,39 @@ class DetailPanel(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, data: RunData) -> None:
+    def __init__(self, data: RunData, autoplay: bool = True) -> None:
         super().__init__()
         self.data = data
+        self.companions = load_companion_runs(data)
+        self._next_window: MainWindow | None = None
         self.setWindowTitle("ASTEROID-NEO Immersive Dynamics Infographic")
-        self.resize(1480, 940)
-        self.canvas = TrajectoryCanvas(data)
+        self.resize(1560, 980)
+        self.setMinimumSize(1080, 720)
+        self.canvas = TrajectoryCanvas(data, self.companions)
         self.details = DetailPanel(data)
         self.sparkline = Sparkline(data)
         self.dashboard = CloseApproachDashboard(data)
-        self.play_button = QPushButton("Pause")
+        self.figure_gallery = FigureGallery(data)
+        self.output_explorer = OutputExplorer(data)
+        self.play_button = QPushButton("Pause" if autoplay else "Play")
         self.scrubber = QSlider(Qt.Orientation.Horizontal)
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.trail_slider = QSlider(Qt.Orientation.Horizontal)
         self.metric_combo = QComboBox()
         self.view_combo = QComboBox()
         self.auto_rotate = QCheckBox("Auto rotate")
+        self.show_comparisons = QCheckBox("Tier overlays")
+        self.show_velocity = QCheckBox("Velocity")
+        self.show_anchors = QCheckBox("CAD anchors")
+        self.show_context = QCheckBox("Sun / Earth")
         self._build_ui()
         self._connect()
-        self.canvas.play()
+        if autoplay:
+            self.canvas.play()
         self.details.update_index(0)
+        self.statusBar().showMessage(
+            f"Loaded {data.bundle}  |  {len(self.companions)} companion trajectories"
+        )
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -1170,13 +1997,16 @@ class MainWindow(QMainWindow):
         controls = self._make_controls()
         root.addWidget(controls)
 
+        self.workspace_tabs = QTabWidget()
+        self.workspace_tabs.setDocumentMode(True)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(0)
-        left_layout.addWidget(self.canvas, 2)
-        left_layout.addWidget(self.dashboard, 1)
+        left_layout.addWidget(self.canvas, 4)
+        left_layout.addWidget(self.sparkline, 1)
         splitter.addWidget(left)
         detail_scroll = QScrollArea()
         detail_scroll.setWidgetResizable(True)
@@ -1188,7 +2018,16 @@ class MainWindow(QMainWindow):
         splitter.addWidget(detail_scroll)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 1)
-        root.addWidget(splitter, 1)
+        self.workspace_tabs.addTab(splitter, "Trajectory")
+
+        analysis_splitter = QSplitter(Qt.Orientation.Vertical)
+        analysis_splitter.addWidget(self.dashboard)
+        analysis_splitter.addWidget(self.figure_gallery)
+        analysis_splitter.setStretchFactor(0, 3)
+        analysis_splitter.setStretchFactor(1, 2)
+        self.workspace_tabs.addTab(analysis_splitter, "Analysis + Figures")
+        self.workspace_tabs.addTab(self.output_explorer, "Data + Report")
+        root.addWidget(self.workspace_tabs, 1)
         self.setCentralWidget(central)
         self._make_menu()
         self._apply_style()
@@ -1206,7 +2045,10 @@ class MainWindow(QMainWindow):
             f"Nearest CAD error {_fmt_km(float(dyn.get('cad_validation_error_km', float('nan'))))}"
         )
         text.setObjectName("headerTitle")
-        bundle = QLabel(str(self.data.bundle))
+        bundle_parts = self.data.bundle.parts
+        compact_bundle = str(Path(*bundle_parts[-4:])) if len(bundle_parts) > 4 else str(self.data.bundle)
+        bundle = QLabel(compact_bundle)
+        bundle.setToolTip(str(self.data.bundle))
         bundle.setObjectName("headerPath")
         layout.addWidget(text, 1)
         layout.addWidget(bundle)
@@ -1215,9 +2057,10 @@ class MainWindow(QMainWindow):
     def _make_controls(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("controls")
-        layout = QHBoxLayout(panel)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(12)
+        layout = QGridLayout(panel)
+        layout.setContentsMargins(14, 8, 14, 9)
+        layout.setHorizontalSpacing(10)
+        layout.setVerticalSpacing(7)
         self.scrubber.setRange(0, len(self.data.jd) - 1)
         self.scrubber.setSingleStep(max(1, len(self.data.jd) // 1000))
         self.speed_slider.setRange(1, max(2, len(self.data.jd) // 90))
@@ -1225,36 +2068,79 @@ class MainWindow(QMainWindow):
         self.trail_slider.setRange(80, min(3000, len(self.data.jd)))
         self.trail_slider.setValue(self.canvas.trail_points)
         self.auto_rotate.setChecked(False)
-        self.view_combo.addItems(["Solar frame", "2029 encounter"])
+        self.show_comparisons.setChecked(bool(self.companions))
+        self.show_comparisons.setEnabled(bool(self.companions))
+        self.show_velocity.setChecked(True)
+        self.show_anchors.setChecked(True)
+        self.show_context.setChecked(True)
+        self.view_combo.addItems(
+            [
+                "Auto encounter focus",
+                "Solar frame",
+                "Earth-Moon context",
+                "2029 encounter",
+            ]
+        )
         self.metric_combo.addItems(["residual", "range delta", "integrated range", "horizons range", "speed", "gi", "oi"])
+        self.play_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause)
+        )
 
-        layout.addWidget(self.play_button)
-        layout.addWidget(QLabel("View"))
-        layout.addWidget(self.view_combo)
-        layout.addWidget(QLabel("Scrub"))
-        layout.addWidget(self.scrubber, 4)
-        layout.addWidget(QLabel("Speed"))
-        layout.addWidget(self.speed_slider, 1)
-        layout.addWidget(QLabel("Trail"))
-        layout.addWidget(self.trail_slider, 1)
-        layout.addWidget(QLabel("Field"))
-        layout.addWidget(self.metric_combo)
-        layout.addWidget(self.auto_rotate)
+        layout.addWidget(self.play_button, 0, 0)
+        layout.addWidget(QLabel("View"), 0, 1)
+        layout.addWidget(self.view_combo, 0, 2)
+        layout.addWidget(QLabel("Timeline"), 0, 3)
+        layout.addWidget(self.scrubber, 0, 4, 1, 8)
+        layout.addWidget(QLabel("Speed"), 1, 0)
+        layout.addWidget(self.speed_slider, 1, 1, 1, 2)
+        layout.addWidget(QLabel("Trail"), 1, 3)
+        layout.addWidget(self.trail_slider, 1, 4, 1, 2)
+        layout.addWidget(QLabel("Field"), 1, 6)
+        layout.addWidget(self.metric_combo, 1, 7)
+        layout.addWidget(self.show_comparisons, 1, 8)
+        layout.addWidget(self.show_velocity, 1, 9)
+        layout.addWidget(self.show_anchors, 1, 10)
+        layout.addWidget(self.show_context, 1, 11)
+        layout.addWidget(self.auto_rotate, 1, 12)
+        layout.setColumnStretch(4, 4)
+        layout.setColumnStretch(11, 1)
         return panel
 
     def _make_menu(self) -> None:
         toolbar = QToolBar("Run")
         toolbar.setMovable(False)
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(toolbar)
         open_action = QAction("Open Bundle", self)
+        open_action.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton))
+        open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self._open_bundle)
         toolbar.addAction(open_action)
         reset_action = QAction("Reset Camera", self)
+        reset_action.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
+        reset_action.setShortcut("R")
         reset_action.triggered.connect(self._reset_camera)
         toolbar.addAction(reset_action)
         jump_action = QAction("Jump 2029 Encounter", self)
+        jump_action.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowForward))
+        jump_action.setShortcut("J")
         jump_action.triggered.connect(self._jump_close_approach)
         toolbar.addAction(jump_action)
+        screenshot_action = QAction("Export View", self)
+        screenshot_action.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
+        screenshot_action.setShortcut("Ctrl+Shift+S")
+        screenshot_action.triggered.connect(self._export_view)
+        toolbar.addAction(screenshot_action)
+        folder_action = QAction("Open Output Folder", self)
+        folder_action.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        folder_action.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.data.bundle)))
+        )
+        toolbar.addAction(folder_action)
+        play_action = QAction(self)
+        play_action.setShortcut("Space")
+        play_action.triggered.connect(self._toggle_play)
+        self.addAction(play_action)
 
     def _connect(self) -> None:
         self.canvas.indexChanged.connect(self.scrubber.setValue)
@@ -1265,6 +2151,10 @@ class MainWindow(QMainWindow):
         self.speed_slider.valueChanged.connect(self.canvas.set_speed)
         self.trail_slider.valueChanged.connect(self.canvas.set_trail)
         self.auto_rotate.toggled.connect(self.canvas.set_auto_rotate)
+        self.show_comparisons.toggled.connect(self.canvas.set_show_comparisons)
+        self.show_velocity.toggled.connect(self.canvas.set_show_velocity)
+        self.show_anchors.toggled.connect(self.canvas.set_show_anchors)
+        self.show_context.toggled.connect(self.canvas.set_show_context)
         self.view_combo.currentTextChanged.connect(self.canvas.set_view_mode)
         self.metric_combo.currentTextChanged.connect(self.sparkline.set_metric)
         self.play_button.clicked.connect(self._toggle_play)
@@ -1273,6 +2163,13 @@ class MainWindow(QMainWindow):
         running = not self.canvas.timer.isActive()
         self.canvas.set_running(running)
         self.play_button.setText("Pause" if running else "Play")
+        self.play_button.setIcon(
+            self.style().standardIcon(
+                QStyle.StandardPixmap.SP_MediaPause
+                if running
+                else QStyle.StandardPixmap.SP_MediaPlay
+            )
+        )
 
     def _reset_camera(self) -> None:
         self.canvas.yaw = -0.72
@@ -1283,6 +2180,9 @@ class MainWindow(QMainWindow):
     def _jump_close_approach(self) -> None:
         self.canvas.pause()
         self.play_button.setText("Play")
+        self.play_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
+        )
         self.view_combo.setCurrentText("2029 encounter")
         self.canvas.set_index(self.data.close_index)
         self.canvas.zoom = 1.25
@@ -1298,20 +2198,42 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not open bundle", str(exc))
             return
         self.canvas.pause()
-        new_window = MainWindow(data)
-        new_window.show()
+        self._next_window = MainWindow(data)
+        self._next_window.show()
         self.close()
+
+    def _export_view(self) -> None:
+        suggested = self.data.bundle / "viewer_workspace.png"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export current workspace",
+            str(suggested),
+            "PNG image (*.png)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".png":
+            target = target.with_suffix(".png")
+        if not self.grab().save(str(target), "PNG"):
+            QMessageBox.critical(self, "Export failed", f"Could not write {target}")
+            return
+        self.statusBar().showMessage(f"Exported {target}", 8000)
+
+    def closeEvent(self, event: Any) -> None:
+        self.canvas.pause()
+        super().closeEvent(event)
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
             """
             QMainWindow, QWidget {
-                background: #07111d;
+                background: #0d1117;
                 color: #eaf4ff;
                 font-family: "Helvetica Neue", Arial, sans-serif;
             }
             QFrame#header {
-                background: #0a1624;
+                background: #161b22;
                 border-bottom: 1px solid rgba(255,255,255,38);
             }
             QLabel#headerTitle {
@@ -1339,8 +2261,9 @@ class MainWindow(QMainWindow):
                 line-height: 1.35;
             }
             QFrame#controls {
-                background: #0a1624;
+                background: #171c23;
                 border-top: 1px solid rgba(255,255,255,32);
+                border-bottom: 1px solid rgba(255,255,255,24);
             }
             QPushButton {
                 background: #163557;
@@ -1364,40 +2287,138 @@ class MainWindow(QMainWindow):
                 border-radius: 7px;
             }
             QComboBox {
-                background: #101f31;
-                border: 1px solid #33475f;
+                background: #20262e;
+                border: 1px solid #46505c;
                 padding: 6px 10px;
                 border-radius: 6px;
             }
+            QLineEdit {
+                background: #151a20;
+                border: 1px solid #46505c;
+                border-radius: 5px;
+                padding: 7px 10px;
+                selection-background-color: #2b6da6;
+            }
             QCheckBox {
                 spacing: 8px;
+            }
+            QTabWidget::pane {
+                border: 0;
+                border-top: 1px solid rgba(255,255,255,24);
+            }
+            QTabBar::tab {
+                background: #171c23;
+                color: #b9c7d7;
+                padding: 9px 18px;
+                border-right: 1px solid rgba(255,255,255,18);
+            }
+            QTabBar::tab:selected {
+                background: #252c35;
+                color: #ffffff;
+                border-bottom: 2px solid #71d3ff;
+            }
+            QTableWidget, QTreeWidget {
+                background: #101419;
+                alternate-background-color: #171c22;
+                border: 1px solid #343c46;
+                gridline-color: #2b323b;
+                selection-background-color: #24577d;
+            }
+            QHeaderView::section {
+                background: #20262e;
+                color: #eaf4ff;
+                border: 0;
+                border-right: 1px solid #343c46;
+                padding: 7px;
+                font-weight: 700;
+            }
+            QFrame#figureTile {
+                background: #151a20;
+                border: 1px solid #343c46;
+                border-radius: 7px;
+            }
+            QLabel#figureTitle {
+                color: #f5f8ff;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QLabel#emptyState {
+                color: #aebdca;
+                font-size: 15px;
+                padding: 50px;
+            }
+            QToolBar, QStatusBar {
+                background: #151a20;
+                border: 0;
+                color: #c9d6e2;
+            }
+            QToolButton {
+                background: transparent;
+                border: 1px solid transparent;
+                padding: 6px;
+            }
+            QToolButton:hover {
+                background: #252c35;
+                border-color: #46505c;
+                border-radius: 5px;
             }
             """
         )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Animated PyQt6 infographic viewer for ASTEROID-NEO run outputs.")
+    parser = argparse.ArgumentParser(description="Standalone Qt6 orbital workbench for validated ASTEROID-NEO run outputs.")
     parser.add_argument(
         "--bundle",
         type=Path,
-        default=DEFAULT_BUNDLE,
+        default=None,
         help="Output directory containing report.json and the generated dynamics CSV tables.",
+    )
+    parser.add_argument("--no-autoplay", action="store_true", help="Open with trajectory playback paused.")
+    parser.add_argument("--start-encounter", action="store_true", help="Open at the nearest 2029 CAD encounter.")
+    parser.add_argument("--smoke-test", action="store_true", help="Render one offscreen frame and exit.")
+    parser.add_argument(
+        "--smoke-tab",
+        choices=["trajectory", "analysis", "data"],
+        default="trajectory",
+        help="Workspace tab rendered by --smoke-test.",
+    )
+    parser.add_argument(
+        "--smoke-screenshot",
+        type=Path,
+        default=Path("outputs/viewer_smoke_test.png"),
+        help="Screenshot path used with --smoke-test.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    data = load_run(args.bundle)
-    app = QApplication(sys.argv[:1])
+    bundle = args.bundle if args.bundle is not None else find_default_bundle()
+    data = load_run(bundle)
+    app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setStyle(QStyleFactory.create("Fusion"))
     palette = app.palette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#07111d"))
+    palette.setColor(QPalette.ColorRole.Window, QColor("#0d1117"))
     palette.setColor(QPalette.ColorRole.WindowText, QColor("#eaf4ff"))
     app.setPalette(palette)
-    window = MainWindow(data)
+    window = MainWindow(data, autoplay=not args.no_autoplay and not args.smoke_test)
     window.show()
+    if args.start_encounter or args.smoke_test:
+        window._jump_close_approach()
+    if args.smoke_test:
+        window.workspace_tabs.setCurrentIndex(
+            {"trajectory": 0, "analysis": 1, "data": 2}[args.smoke_tab]
+        )
+        for _ in range(4):
+            app.processEvents()
+        target = args.smoke_screenshot.expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not window.grab().save(str(target), "PNG"):
+            raise RuntimeError(f"Could not write smoke-test screenshot: {target}")
+        print(f"viewer smoke test wrote {target}")
+        window.close()
+        return 0
     return app.exec()
 
 

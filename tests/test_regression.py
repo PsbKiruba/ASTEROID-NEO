@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import asteroid_neo as neo
@@ -111,7 +113,58 @@ def test_dense_bundle_loading_and_cad_anchor_matching() -> None:
     assert run.calendar[run.close_index].startswith("A.D. 2029-Apr-13 21:45")
     assert run.anchors[0].nearest_index == 2
     assert run.anchors[0].integrated_minus_cad_km == pytest.approx(42.0)
-    assert run.earth_fixed_au.tolist() == pytest.approx(run.pos_au[2].tolist())
+    assert math.isclose(float(math.hypot(*run.earth_fixed_au[:2])), 1.0, rel_tol=1.0e-12)
+    assert run.earth_source.startswith("1 au circular Earth context")
+    assert run.earth_pos_au.shape == run.pos_au.shape
+
+
+def test_viewer_spice_earth_geometry_matches_de442s_fixture() -> None:
+    report = {
+        "dynamics": {
+            "numerical_diagnostics": {
+                "integrated_state_convention": {
+                    "state_frame": "J2000_ecliptic",
+                    "state_origin": "SSB",
+                }
+            }
+        }
+    }
+    states = viewer._spice_earth_sun_states(
+        np.asarray([2462240.416666667], dtype=float),
+        report,
+    )
+    assert states is not None
+    earth, sun, source = states
+    assert source.startswith("SPICE DE442s")
+    assert earth.shape == (1, 3)
+    assert sun.shape == (1, 3)
+    assert earth[0] == pytest.approx(
+        [-0.916169268091995, -0.406309368100951, 0.0000608372346940705],
+        abs=2.0e-12,
+    )
+
+
+def test_viewer_offscreen_smoke_render(tmp_path: Path) -> None:
+    screenshot = tmp_path / "viewer.png"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(viewer.__file__)),
+            "--bundle",
+            str(FIXTURE_BUNDLE),
+            "--smoke-test",
+            "--smoke-screenshot",
+            str(screenshot),
+        ],
+        cwd=Path(viewer.__file__).parent,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+    assert screenshot.exists()
+    assert screenshot.stat().st_size > 10_000
 
 
 def test_output_schema_validation_accepts_fixture_bundle() -> None:
