@@ -205,11 +205,19 @@ The Tier C OD loop fits the state at the last retained pre-cutoff observation,
 then propagates that fitted state to the declared forecast cutoff. This avoids
 solving a poorly conditioned multi-year backward OD problem at every residual
 evaluation. Initial states are observation-only: the seed pool combines a
-range-grid initializer with N-body endpoint shooting. Dense bundles are thinned
-with a quality-balanced multi-apparition selector that preserves endpoints,
-apparitions, stations, catalogs, and reported quality. The benchmark no longer
-uses the former 58/180-day recent-arc bottleneck; its Tier C profiles retain
-160-192 representative rows across the full supplied pre-cutoff arc.
+range-grid initializer with N-body endpoint shooting over the latest
+pre-cutoff apparition. All seed branches are then fitted on a short arc and
+forward-scored with the state-only N-body model on a sparse sample spanning
+every available apparition. The best candidate in each logarithmic range bin
+competes for the bounded full-arc variational solve, and every
+non-promoted branch is retained in the diagnostics with its screening score and
+reason. Endpoint shooting itself uses a small range-diverse trial budget and a
+per-propagation runtime guard so a singular trial branch cannot consume the
+profile-level timeout. Dense bundles are thinned with a quality-balanced multi-apparition
+selector that preserves endpoints, apparitions, stations, catalogs, and
+reported quality. The benchmark no longer uses the former 58/180-day
+recent-arc bottleneck; its Tier C profiles retain 160-192 representative rows
+across the full supplied pre-cutoff arc.
 
 The benchmark profile keeps range-diverse seed candidates, stages differential
 correction through short-arc, multi-apparition, and full-pre-cutoff masks, performs
@@ -240,9 +248,11 @@ than hidden. Holdout validation removes a complete internal apparition when at
 least three exist, otherwise it falls back to complete observing-night blocks.
 Optical-only A1/A2/A3 trials jointly fit
 the six-state vector and force parameters, retain state-force cross-covariance,
-and are attempted only for arcs with enough leverage. They are bounded by
-physical plausibility and uncertainty checks and are applied to the forecast
-only when the gate passes. Rejected force
+and are attempted only for arcs with enough leverage after the optical OD,
+holdout, and range-branch gates pass. Residual and Jacobian evaluations share
+the same state/sensitivity propagation. Trials are bounded by physical
+plausibility and uncertainty checks and are applied to the forecast only when
+the gate passes. Rejected force
 trials remain in the diagnostics as force-model drift, not as forecast evidence.
 Radar-assisted Tier C+ is deliberately separate. Supply `--radar-csv` directly
 or `--radar-root` to the benchmark runner. Radar CSVs accept `jd_tdb` or
@@ -604,6 +614,14 @@ Starts from the optical Tier C solution and adds pre-cutoff range/range-rate
 constraints. It is reported and benchmarked separately; a Tier C+ result is not
 used to make the optical-only Tier C claim look stronger.
 ```
+
+The PDF-derived hypothesis quantities and Tier C answer different questions.
+PDF formulas and furnished values are reproduced as hypothesis diagnostics;
+Tier C neither refits nor overwrites them. Tier C is an independent
+astrometry-only regression and future-state validation protocol for the
+broader dynamical prediction claim. A Tier C rejection therefore limits that
+broader forecast claim; it does not degrade or invalidate faithful reproduction
+of the original PDF calculations.
 
 Examples:
 

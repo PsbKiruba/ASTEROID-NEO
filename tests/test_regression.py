@@ -680,6 +680,13 @@ def test_tier_c_astrometry_fit_uses_nbody_od_model(tmp_path: Path) -> None:
     assert diagnostics["astrometry_fit_exact_polish_status"] == "accepted"
     assert diagnostics["astrometry_fit_integrator_consistency_status"] == "accepted"
     assert diagnostics["astrometry_fit_stage_count"] >= 4
+    assert diagnostics["astrometry_fit_branch_discovery_count"] >= 1
+    assert diagnostics["astrometry_fit_full_arc_promoted_count"] <= 4
+    assert diagnostics["astrometry_fit_full_arc_completed_count"] >= 1
+    assert all(
+        "promotion_reason" in row
+        for row in diagnostics["astrometry_fit_branch_discovery_records"]
+    )
     assert diagnostics["astrometry_light_time_model"] == "iterative_first_order_retarded_position"
     assert diagnostics["astrometry_aberration_model"] == "first_order_observer_velocity_transverse_aberration"
     assert diagnostics["astrometry_fit_rms_arcsec"] < 2.0e-2

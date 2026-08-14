@@ -5114,13 +5114,37 @@ def _astrometry_only_state_candidates(
     if len(jd) < 2:
         raise SourceError("Tier C observation-only OD seed needs at least two observations")
 
-    span = max(float(jd[-1] - jd[0]), 1.0e-9)
-    pair_set: set[tuple[int, int]] = {(0, len(jd) - 1)}
-    if len(jd) >= 4:
-        pair_set.add((0, int(round((len(jd) - 1) * 0.67))))
-        pair_set.add((int(round((len(jd) - 1) * 0.33)), len(jd) - 1))
-    if len(jd) >= 6:
-        pair_set.add((int(round((len(jd) - 1) * 0.20)), int(round((len(jd) - 1) * 0.80))))
+    apparition_ids = _astrometry_apparition_ids(jd)
+    latest_apparition = int(np.max(apparition_ids))
+    seed_indices = np.flatnonzero(apparition_ids == latest_apparition)
+    if len(seed_indices) < 2:
+        seed_indices = np.arange(max(0, len(jd) - min(len(jd), 8)), len(jd))
+    span = max(
+        float(jd[seed_indices[-1]] - jd[seed_indices[0]]),
+        1.0e-9,
+    )
+    seed_pair = (int(seed_indices[0]), int(seed_indices[-1]))
+    pair_set: set[tuple[int, int]] = {seed_pair}
+    if len(seed_indices) >= 4:
+        pair_set.add(
+            (
+                int(seed_indices[0]),
+                int(seed_indices[int(round((len(seed_indices) - 1) * 0.67))]),
+            )
+        )
+        pair_set.add(
+            (
+                int(seed_indices[int(round((len(seed_indices) - 1) * 0.33))]),
+                int(seed_indices[-1]),
+            )
+        )
+    if len(seed_indices) >= 6:
+        pair_set.add(
+            (
+                int(seed_indices[int(round((len(seed_indices) - 1) * 0.20))]),
+                int(seed_indices[int(round((len(seed_indices) - 1) * 0.80))]),
+            )
+        )
     pairs = sorted((i, j) for i, j in pair_set if 0 <= i < j < len(jd) and abs(float(jd[j] - jd[i])) > 1.0e-7)
     if not pairs:
         raise SourceError("Tier C observation-only OD seed could not form a usable observation pair")
@@ -5191,7 +5215,7 @@ def _astrometry_only_state_candidates(
     # favor a distant, nearly linear track even when the true NEO range is much
     # smaller. Preserve range-diverse starts so the N-body differential
     # correction has a fair chance to find the close solution.
-    full_pair = (0, len(jd) - 1)
+    full_pair = seed_pair
     full_pair_scored = [item for item in scored if item[2] == full_pair]
     full_pair_limit = max(primary_count + 1, int(max_candidates) // 2)
     full_pair_targets = [0.10, 0.16, 0.25, 0.40, 0.65, 1.0, 1.6, 2.5, 4.0]
@@ -5236,6 +5260,9 @@ def _astrometry_only_state_candidates(
         "astrometry_seed_best_linear_rms_arcsec": float(best_score),
         "astrometry_seed_best_pair_indices": [int(best_pair[0]), int(best_pair[1])],
         "astrometry_seed_best_pair_jd_tdb": [float(jd[best_pair[0]]), float(jd[best_pair[1]])],
+        "astrometry_seed_apparition_id": int(latest_apparition),
+        "astrometry_seed_apparition_observation_count": int(len(seed_indices)),
+        "astrometry_seed_apparition_span_days": float(span),
         "astrometry_seed_best_ranges_au": [float(best_rho_i), float(best_rho_j)],
         "astrometry_seed_state_epoch_jd_tdb": float(state_epoch_jd),
         "astrometry_seed_state_norm_au": float(np.linalg.norm(best_state[:3])),
@@ -5660,6 +5687,7 @@ def _fit_pre_cutoff_astrometric_state(
     variational_jacobian_status = "not-run"
     variational_jacobian_eval_count = 0
     variational_jacobian_failure = ""
+    variational_failed_trial_state_count = 0
 
     mu_sun_fit = GM_SUN_M3_S2 * (SECONDS_PER_DAY * SECONDS_PER_DAY) / (AU_M**3)
     perturber_runtime_variational: dict[str, dict[str, Any]] = {}
@@ -5764,6 +5792,7 @@ def _fit_pre_cutoff_astrometric_state(
         max_step_override: float | None = None,
         rtol_override: float | None = None,
         atol_override: float | None = None,
+        deadline_monotonic: float | None = None,
     ) -> tuple[Any, Any]:
         state_arr = np.asarray(state, dtype=float)
         start = float(start_jd)
@@ -5776,6 +5805,11 @@ def _fit_pre_cutoff_astrometric_state(
             raise SourceError("STM propagation requires scipy.integrate.solve_ivp") from exc
 
         def aug_rhs(t_value: float, aug_state: Any) -> Any:
+            if (
+                deadline_monotonic is not None
+                and time.monotonic() > float(deadline_monotonic)
+            ):
+                raise TimeoutError("STM trial propagation exceeded its runtime guard")
             y = np.asarray(aug_state[:6], dtype=float)
             phi = np.asarray(aug_state[6:], dtype=float).reshape(6, 6)
             ydot = variational_rhs_state(t_value, y)
@@ -5805,6 +5839,7 @@ def _fit_pre_cutoff_astrometric_state(
         max_step_override: float | None = None,
         rtol_override: float | None = None,
         atol_override: float | None = None,
+        deadline_monotonic: float | None = None,
     ) -> tuple[Any, Any]:
         state_arr = np.asarray(state, dtype=float)
         mask_arr = np.asarray(mask, dtype=bool)
@@ -5823,6 +5858,13 @@ def _fit_pre_cutoff_astrometric_state(
             raise SourceError("STM observation propagation requires scipy.integrate.solve_ivp") from exc
 
         def aug_rhs(t_value: float, aug_state: Any) -> Any:
+            if (
+                deadline_monotonic is not None
+                and time.monotonic() > float(deadline_monotonic)
+            ):
+                raise TimeoutError(
+                    "STM observation propagation exceeded its runtime guard"
+                )
             y = np.asarray(aug_state[:6], dtype=float)
             phi = np.asarray(aug_state[6:], dtype=float).reshape(6, 6)
             ydot = variational_rhs_state(t_value, y)
@@ -5859,6 +5901,7 @@ def _fit_pre_cutoff_astrometric_state(
         max_step_override: float | None = None,
         rtol_override: float | None = None,
         atol_override: float | None = None,
+        deadline_monotonic: float | None = None,
     ) -> tuple[Any, Any]:
         """Propagate state and analytic sensitivities to state+A1/A2/A3."""
         state_arr = np.asarray(state, dtype=float)
@@ -5883,6 +5926,13 @@ def _fit_pre_cutoff_astrometric_state(
             raise SourceError("force-sensitivity propagation requires scipy.integrate.solve_ivp") from exc
 
         def aug_rhs(t_value: float, aug_state: Any) -> Any:
+            if (
+                deadline_monotonic is not None
+                and time.monotonic() > float(deadline_monotonic)
+            ):
+                raise TimeoutError(
+                    "force-sensitivity propagation exceeded its runtime guard"
+                )
             y = np.asarray(aug_state[:6], dtype=float)
             sensitivity = np.asarray(aug_state[6:], dtype=float).reshape(6, 9)
             ydot = variational_rhs_state(t_value, y)
@@ -5931,6 +5981,7 @@ def _fit_pre_cutoff_astrometric_state(
         rtol_override: float | None = None,
         atol_override: float | None = None,
         neo_override: Any | None = None,
+        trial_timeout_seconds: float | None = None,
     ) -> Any:
         state_arr = np.asarray(state, dtype=float)
         if mask is None:
@@ -5961,6 +6012,11 @@ def _fit_pre_cutoff_astrometric_state(
             [],
             include_relativity,
             include_standard_nongrav,
+            (
+                time.monotonic() + float(trial_timeout_seconds)
+                if trial_timeout_seconds is not None
+                else None
+            ),
         )
         propagated_asc = np.asarray(propagated_desc, dtype=float)[::-1]
         return np.column_stack(
@@ -6024,8 +6080,18 @@ def _fit_pre_cutoff_astrometric_state(
     def shooting_seed_candidates() -> tuple[list[Any], dict[str, Any]]:
         if len(obs_jd) < 2:
             return [], {"astrometry_shooting_seed_count": 0}
-        first_index = 0
-        last_index = len(obs_jd) - 1
+        shooting_apparition = _astrometry_apparition_ids(obs_jd)
+        latest_shooting_apparition = int(np.max(shooting_apparition))
+        shooting_indices = np.flatnonzero(
+            shooting_apparition == latest_shooting_apparition
+        )
+        if len(shooting_indices) < 2:
+            shooting_indices = np.arange(
+                max(0, len(obs_jd) - min(len(obs_jd), 8)),
+                len(obs_jd),
+            )
+        first_index = int(shooting_indices[0])
+        last_index = int(shooting_indices[-1])
         dt_pair = float(obs_jd[last_index] - obs_jd[first_index])
         if abs(dt_pair) <= 1.0e-9:
             return [], {"astrometry_shooting_seed_count": 0}
@@ -6095,36 +6161,94 @@ def _fit_pre_cutoff_astrometric_state(
 
         trial_rows: list[tuple[float, float, Any, float, float]] = []
         residuals: list[float] = []
-        trial_budget = max(6, min(len(shortlist), int(max_seed_candidates)))
-        for rho_i, rho_j in shortlist[:trial_budget]:
+        shooting_timeout_count = 0
+        trial_budget = min(len(shortlist), max(2, min(int(max_seed_candidates), 4)))
+        trial_pairs: list[tuple[float, float]] = []
+
+        def add_trial_pair(rho_i: float, rho_j: float) -> None:
+            pair = (float(rho_i), float(rho_j))
+            if pair not in trial_pairs and len(trial_pairs) < trial_budget:
+                trial_pairs.append(pair)
+
+        if linear_rows:
+            add_trial_pair(linear_rows[0][1], linear_rows[0][2])
+        for target_range in [0.16, 0.65, 2.5, 5.0]:
+            if len(trial_pairs) >= trial_budget or not linear_rows:
+                break
+            _, rho_i, rho_j = min(
+                linear_rows,
+                key=lambda row: max(
+                    abs(math.log(max(row[1], 1.0e-12) / target_range)),
+                    abs(math.log(max(row[2], 1.0e-12) / target_range)),
+                )
+                + 0.01 * math.log1p(max(row[0], 0.0)),
+            )
+            add_trial_pair(rho_i, rho_j)
+        for rho_i, rho_j in shortlist:
+            if len(trial_pairs) >= trial_budget:
+                break
+            add_trial_pair(rho_i, rho_j)
+
+        for rho_i, rho_j in trial_pairs:
             pos_i = observer[first_index] + float(rho_i) * los[first_index]
             pos_j = observer[last_index] + float(rho_j) * los[last_index]
             velocity_guess = (pos_j - pos_i) / dt_pair
             scale = max(float(np.linalg.norm(pos_j - pos_i)), 0.05)
+            shot_cache: dict[str, Any] = {}
 
-            def endpoint_residual(velocity: Any) -> Any:
-                start_state = np.concatenate([pos_i, np.asarray(velocity, dtype=float)])
+            def endpoint_model(velocity: Any) -> tuple[Any, Any]:
+                nonlocal shooting_timeout_count
+                velocity_arr = np.asarray(velocity, dtype=float)
+                cached_velocity = shot_cache.get("velocity")
+                if (
+                    cached_velocity is not None
+                    and np.array_equal(velocity_arr, cached_velocity)
+                ):
+                    return shot_cache["residual"], shot_cache["jacobian"]
+                start_state = np.concatenate([pos_i, velocity_arr])
                 try:
-                    end_state = propagate_state_between(
+                    end_state, endpoint_stm = propagate_state_between_with_stm(
                         start_state,
                         float(obs_jd[first_index]),
                         float(obs_jd[last_index]),
                         max_step_override=coarse_fit_step_days,
                         rtol_override=coarse_fit_rtol,
                         atol_override=coarse_fit_atol,
+                        deadline_monotonic=time.monotonic() + 3.0,
                     )
+                    residual = (np.asarray(end_state[:3], dtype=float) - pos_j) / scale
+                    jacobian = np.asarray(endpoint_stm[:3, 3:6], dtype=float) / scale
+                except TimeoutError:
+                    shooting_timeout_count += 1
+                    residual = np.full(3, 1.0e6, dtype=float)
+                    jacobian = np.zeros((3, 3), dtype=float)
                 except Exception:
-                    return np.full(3, 1.0e9, dtype=float)
-                return (np.asarray(end_state[:3], dtype=float) - pos_j) / scale
+                    residual = np.full(3, 1.0e6, dtype=float)
+                    jacobian = np.zeros((3, 3), dtype=float)
+                shot_cache.update(
+                    {
+                        "velocity": velocity_arr.copy(),
+                        "residual": residual,
+                        "jacobian": jacobian,
+                    }
+                )
+                return residual, jacobian
+
+            def endpoint_residual(velocity: Any) -> Any:
+                return endpoint_model(velocity)[0]
+
+            def endpoint_jacobian(velocity: Any) -> Any:
+                return endpoint_model(velocity)[1]
 
             try:
                 shot = least_squares(
                     endpoint_residual,
                     np.clip(velocity_guess, -0.25 + 1.0e-12, 0.25 - 1.0e-12),
+                    jac=endpoint_jacobian,
                     x_scale=np.maximum(np.abs(velocity_guess), 1.0e-4),
                     bounds=(-0.25, 0.25),
                     loss="linear",
-                    max_nfev=10,
+                    max_nfev=4,
                 )
                 start_state = np.concatenate([pos_i, np.asarray(shot.x, dtype=float)])
                 epoch_state = propagate_state_between(
@@ -6180,14 +6304,23 @@ def _fit_pre_cutoff_astrometric_state(
         return out, {
             "astrometry_shooting_seed_count": int(len(out)),
             "astrometry_shooting_seed_trial_count": int(len(trial_rows)),
+            "astrometry_shooting_seed_trial_budget": int(trial_budget),
+            "astrometry_shooting_seed_timeout_count": int(shooting_timeout_count),
+            "astrometry_shooting_seed_trial_timeout_seconds": 3.0,
             "astrometry_shooting_seed_shortlist_count": int(len(shortlist)),
             "astrometry_shooting_seed_selected_ranges_au": selected_ranges,
             "astrometry_shooting_seed_best_linear_rms_arcsec": float(trial_rows[0][0]) if trial_rows else float("nan"),
             "astrometry_shooting_seed_best_endpoint_residual_au": float(min(residuals)) if residuals else float("nan"),
-            "astrometry_shooting_seed_method": "staged_range_diverse_full_arc_nbody_endpoint_shooting",
+            "astrometry_shooting_seed_apparition_id": int(
+                latest_shooting_apparition
+            ),
+            "astrometry_shooting_seed_arc_days": float(dt_pair),
+            "astrometry_shooting_seed_method": "staged_range_diverse_latest_apparition_nbody_endpoint_shooting",
         }
 
+    shooting_started_monotonic = time.monotonic()
     shooting_candidates, shooting_diagnostics = shooting_seed_candidates()
+    shooting_elapsed_seconds = time.monotonic() - shooting_started_monotonic
     combined_candidates: list[Any] = []
     shooting_limit = max(1, min(len(shooting_candidates), int(max_seed_candidates)))
     ordered_seed_pool = [*shooting_candidates[:shooting_limit], *seed_candidates, *shooting_candidates[shooting_limit:]]
@@ -6207,6 +6340,7 @@ def _fit_pre_cutoff_astrometric_state(
         rtol_override: float | None = None,
         atol_override: float | None = None,
         neo_override: Any | None = None,
+        trial_timeout_seconds: float | None = None,
     ) -> tuple[Any, Any, Any]:
         mask_arr = None if mask is None else np.asarray(mask, dtype=bool)
         obs_state = propagate_to_observations(
@@ -6216,6 +6350,7 @@ def _fit_pre_cutoff_astrometric_state(
             rtol_override=rtol_override,
             atol_override=atol_override,
             neo_override=neo_override,
+            trial_timeout_seconds=trial_timeout_seconds,
         )
         pos = np.asarray(obs_state[:, :3], dtype=float)
         vel = np.asarray(obs_state[:, 3:6], dtype=float)
@@ -6242,6 +6377,7 @@ def _fit_pre_cutoff_astrometric_state(
         rtol_override: float | None = None,
         atol_override: float | None = None,
         neo_override: Any | None = None,
+        trial_timeout_seconds: float | None = None,
     ) -> Any:
         unit, _, _ = predict_unit_with_metadata(
             state,
@@ -6250,6 +6386,7 @@ def _fit_pre_cutoff_astrometric_state(
             rtol_override=rtol_override,
             atol_override=atol_override,
             neo_override=neo_override,
+            trial_timeout_seconds=trial_timeout_seconds,
         )
         return unit
 
@@ -6422,6 +6559,7 @@ def _fit_pre_cutoff_astrometric_state(
         max_step_override: float | None = None,
         rtol_override: float | None = None,
         atol_override: float | None = None,
+        trial_timeout_seconds: float | None = None,
     ) -> Any:
         use_los = los[mask]
         use_sigma_ra = sigma_ra_arcsec[mask]
@@ -6431,7 +6569,7 @@ def _fit_pre_cutoff_astrometric_state(
 
         def residuals(state: Any) -> Any:
             state_arr = np.asarray(state, dtype=float)
-            penalty = np.full(2 * len(use_los), 1.0e9, dtype=float)
+            penalty = np.full(2 * len(use_los), 1.0e6, dtype=float)
             if (
                 state_arr.shape != (6,)
                 or not np.all(np.isfinite(state_arr))
@@ -6446,6 +6584,7 @@ def _fit_pre_cutoff_astrometric_state(
                 max_step_override=max_step_override,
                 rtol_override=rtol_override,
                 atol_override=atol_override,
+                trial_timeout_seconds=trial_timeout_seconds,
             )
             bias_east, bias_north = debias_arrays()
             use_bias_east = bias_east[mask]
@@ -6531,6 +6670,127 @@ def _fit_pre_cutoff_astrometric_state(
             rows.append(east_row)
             rows.append(north_row)
         return np.asarray(rows, dtype=float)
+
+    def cached_variational_residual_problem(
+        mask: Any,
+        max_step_override: float | None = None,
+        rtol_override: float | None = None,
+        atol_override: float | None = None,
+        trial_timeout_seconds: float | None = None,
+    ) -> tuple[Any, Any]:
+        """Build residual/Jacobian callables sharing one STM propagation per state."""
+        mask_arr = np.asarray(mask, dtype=bool)
+        use_los = los[mask_arr]
+        use_observer = observer[mask_arr]
+        use_observer_velocity = observer_velocity[mask_arr]
+        use_sigma_ra = sigma_ra_arcsec[mask_arr]
+        use_sigma_dec = sigma_dec_arcsec[mask_arr]
+        use_sigma_corr = sigma_correlation[mask_arr]
+        bases = [tangent_basis(row) for row in use_los]
+        cache: dict[str, Any] = {}
+
+        def evaluate(state: Any) -> tuple[Any, Any]:
+            nonlocal variational_jacobian_status, variational_jacobian_eval_count, variational_jacobian_failure, variational_failed_trial_state_count
+            state_arr = np.asarray(state, dtype=float)
+            cached_state = cache.get("state")
+            if cached_state is not None and np.array_equal(state_arr, cached_state):
+                return cache["residual"], cache["jacobian"]
+            if (
+                state_arr.shape != (6,)
+                or not np.all(np.isfinite(state_arr))
+                or float(np.linalg.norm(state_arr[:3])) > 12.0
+                or float(np.linalg.norm(state_arr[:3])) < 0.02
+                or float(np.linalg.norm(state_arr[3:])) > 0.25
+            ):
+                residual = np.full(2 * len(use_los), 1.0e6, dtype=float)
+                jacobian = np.zeros((2 * len(use_los), 6), dtype=float)
+            else:
+                try:
+                    states, stms = propagate_to_observations_with_stm(
+                        state_arr,
+                        mask_arr,
+                        max_step_override=max_step_override,
+                        rtol_override=rtol_override,
+                        atol_override=atol_override,
+                        deadline_monotonic=(
+                            time.monotonic() + float(trial_timeout_seconds)
+                            if trial_timeout_seconds is not None
+                            else None
+                        ),
+                    )
+                    pos = np.asarray(states[:, :3], dtype=float)
+                    vel = np.asarray(states[:, 3:6], dtype=float)
+                    emit_pos = pos.copy()
+                    for _ in range(3):
+                        rel_iter = emit_pos - use_observer
+                        light_time_days = (
+                            np.linalg.norm(rel_iter, axis=1)
+                            / max(c_au_d, 1.0e-300)
+                        )
+                        emit_pos = pos - vel * light_time_days[:, None]
+                    rel = emit_pos - use_observer
+                    unit = rel / np.maximum(
+                        np.linalg.norm(rel, axis=1)[:, None],
+                        1.0e-300,
+                    )
+                    pred = _apply_first_order_aberration(
+                        unit,
+                        use_observer_velocity,
+                    )
+                    bias_east, bias_north = debias_arrays()
+                    use_bias_east = bias_east[mask_arr]
+                    use_bias_north = bias_north[mask_arr]
+                    delta = pred - use_los
+                    values: list[float] = []
+                    for idx, (east, north) in enumerate(bases):
+                        east_residual = (
+                            float(np.dot(delta[idx], east) * ARCSEC_PER_RAD)
+                            - float(use_bias_east[idx])
+                        )
+                        north_residual = (
+                            float(np.dot(delta[idx], north) * ARCSEC_PER_RAD)
+                            - float(use_bias_north[idx])
+                        )
+                        east_normalized = east_residual / float(use_sigma_ra[idx])
+                        north_normalized = (
+                            north_residual / float(use_sigma_dec[idx])
+                            - float(use_sigma_corr[idx]) * east_normalized
+                        ) / math.sqrt(
+                            max(
+                                1.0 - float(use_sigma_corr[idx]) ** 2,
+                                1.0e-6,
+                            )
+                        )
+                        values.extend([east_normalized, north_normalized])
+                    residual = np.asarray(values, dtype=float)
+                    jacobian = apparent_residual_jacobian(
+                        states,
+                        stms,
+                        mask_arr,
+                    )
+                    variational_jacobian_eval_count += 1
+                    variational_jacobian_status = (
+                        "accepted_analytic_cached_force_light_time_aberration"
+                    )
+                    variational_jacobian_failure = ""
+                except Exception as exc:
+                    variational_jacobian_failure = str(exc)
+                    variational_failed_trial_state_count += 1
+                    residual = np.full(2 * len(use_los), 1.0e6, dtype=float)
+                    jacobian = np.zeros((2 * len(use_los), 6), dtype=float)
+            cache.update(
+                {
+                    "state": state_arr.copy(),
+                    "residual": residual,
+                    "jacobian": jacobian,
+                }
+            )
+            return residual, jacobian
+
+        return (
+            lambda state: evaluate(state)[0],
+            lambda state: evaluate(state)[1],
+        )
 
     def residual_jacobian_for(
         mask: Any,
@@ -6630,6 +6890,7 @@ def _fit_pre_cutoff_astrometric_state(
             max_count=min(train_count, 24),
             max_span_days=60.0,
         )
+    discovery_results: list[dict[str, Any]] = []
     coarse_results: list[tuple[float, Any, Any, int]] = []
     final_candidate_records: list[dict[str, Any]] = []
     best_result = None
@@ -6640,16 +6901,41 @@ def _fit_pre_cutoff_astrometric_state(
         multi_pass_nfev = max(10, min(int(fit_max_nfev), 30))
         coarse_pass_nfev = max(12, min(int(fit_max_nfev), 50))
         final_pass_nfev = max(20, int(fit_max_nfev))
+        second_pass_nfev = max(12, int(round(final_pass_nfev * 0.5)))
+        exact_pass_nfev = max(16, min(int(fit_max_nfev), 24))
     else:
-        short_pass_nfev = max(8, min(int(fit_max_nfev), max(10, int(round(float(fit_max_nfev) * 0.20)))))
-        multi_pass_nfev = max(10, min(int(fit_max_nfev), max(16, int(round(float(fit_max_nfev) * 0.35)))))
-        coarse_pass_nfev = max(12, min(int(fit_max_nfev), max(24, int(round(float(fit_max_nfev) * 0.55)))))
-        final_pass_nfev = max(16, min(int(fit_max_nfev), max(36, int(round(float(fit_max_nfev) * 0.70)))))
-    second_pass_nfev = max(12, int(round(final_pass_nfev * 0.5)))
-    exact_pass_nfev = max(16, min(int(fit_max_nfev), 24 if fit_integrator_method == "RK4" else 32))
+        short_pass_nfev = min(int(fit_max_nfev), 8)
+        multi_pass_nfev = 1
+        coarse_pass_nfev = min(int(fit_max_nfev), 8)
+        final_pass_nfev = min(int(fit_max_nfev), 10)
+        second_pass_nfev = min(int(fit_max_nfev), 8)
+        exact_pass_nfev = min(int(fit_max_nfev), 12)
+    discovery_stage_specs = [
+        ("short_arc", short_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, short_pass_nfev),
+    ]
+    if fit_integrator_method == "RK4":
+        discovery_stage_specs.append(
+            ("multi_apparition", multi_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, multi_pass_nfev)
+        )
+    multi_screen_stage_spec = (
+        "multi_apparition_forward_screen",
+        multi_mask,
+        coarse_fit_step_days,
+        coarse_fit_rtol,
+        coarse_fit_atol,
+        1 if fit_integrator_method == "DOP853" else multi_pass_nfev,
+    )
+    full_arc_stage_spec = (
+        "full_pre_cutoff",
+        fit_mask,
+        polish_fit_step_days,
+        polish_fit_rtol,
+        polish_fit_atol,
+        coarse_pass_nfev,
+    )
     seed_stage_specs = [
         ("short_arc", short_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, short_pass_nfev),
-        ("multi_apparition", multi_mask, coarse_fit_step_days, coarse_fit_rtol, coarse_fit_atol, multi_pass_nfev),
+        multi_screen_stage_spec,
         ("full_pre_cutoff", fit_mask, polish_fit_step_days, polish_fit_rtol, polish_fit_atol, coarse_pass_nfev),
     ]
     stage_specs = [
@@ -6675,42 +6961,181 @@ def _fit_pre_cutoff_astrometric_state(
         }
         for name, mask, step_days, rtol_value, atol_value, max_nfev in stage_specs
     ]
-    for seed in seed_candidates:
+
+    def state_fit_problem(
+        mask: Any,
+        step_days: float,
+        rtol_value: float,
+        atol_value: float,
+        trial_timeout_seconds: float | None = None,
+    ) -> tuple[Any, Any]:
+        if fit_integrator_method == "DOP853":
+            return cached_variational_residual_problem(
+                mask,
+                max_step_override=step_days,
+                rtol_override=rtol_value,
+                atol_override=atol_value,
+                trial_timeout_seconds=trial_timeout_seconds,
+            )
+        return (
+            residuals_for(
+                mask,
+                max_step_override=step_days,
+                rtol_override=rtol_value,
+                atol_override=atol_value,
+            ),
+            "2-point",
+        )
+
+    branch_discovery_started_monotonic = time.monotonic()
+    for seed_rank, seed in enumerate(seed_candidates, start=1):
         seed = bounded_seed(seed)
         seed_scale = x_scale_for(seed)
         candidate = None
         current = seed
         total_nfev = 0
-        for _, stage_mask, step_days, rtol_value, atol_value, stage_nfev in seed_stage_specs:
+        for _, stage_mask, step_days, rtol_value, atol_value, stage_nfev in discovery_stage_specs:
             if int(np.count_nonzero(stage_mask)) < 3:
                 continue
-            candidate = least_squares(
-                residuals_for(
-                    stage_mask,
-                    max_step_override=step_days,
-                    rtol_override=rtol_value,
-                    atol_override=atol_value,
-                ),
-                bounded_seed(current),
-                x_scale=seed_scale,
-                bounds=(state_lower, state_upper),
-                loss="soft_l1",
-                f_scale=1.0,
-                max_nfev=stage_nfev,
+            stage_residual, stage_jacobian = state_fit_problem(
+                stage_mask,
+                step_days,
+                rtol_value,
+                atol_value,
+                trial_timeout_seconds=2.0 if fit_integrator_method == "DOP853" else None,
             )
+            try:
+                candidate = least_squares(
+                    stage_residual,
+                    bounded_seed(current),
+                    jac=stage_jacobian,
+                    x_scale=seed_scale,
+                    bounds=(state_lower, state_upper),
+                    loss="soft_l1",
+                    f_scale=1.0,
+                    max_nfev=stage_nfev,
+                )
+            except Exception:
+                candidate = None
+                break
             total_nfev += int(candidate.nfev)
             current = bounded_seed(candidate.x)
         if candidate is None:
             continue
-        candidate_residual = residuals_for(
-            fit_mask,
-            max_step_override=polish_fit_step_days,
-            rtol_override=polish_fit_rtol,
-            atol_override=polish_fit_atol,
-        )(current)
+        if fit_integrator_method == "DOP853":
+            try:
+                candidate_residual = np.asarray(
+                    residuals_for(
+                        multi_mask,
+                        max_step_override=coarse_fit_step_days,
+                        rtol_override=coarse_fit_rtol,
+                        atol_override=coarse_fit_atol,
+                        trial_timeout_seconds=8.0,
+                    )(current),
+                    dtype=float,
+                )
+            except Exception:
+                continue
+        else:
+            candidate_residual = np.asarray(candidate.fun, dtype=float)
         candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
         candidate.x = current
-        coarse_results.append((candidate_cost, candidate, seed_scale, total_nfev))
+        latest_topocentric_range_au = float(
+            np.linalg.norm(np.asarray(current[:3], dtype=float) - observer[-1])
+        )
+        discovery_results.append(
+            {
+                "seed_rank": int(seed_rank),
+                "score": float(candidate_cost),
+                "candidate": candidate,
+                "scale": seed_scale,
+                "nfev": int(total_nfev),
+                "latest_topocentric_range_au": latest_topocentric_range_au,
+                "promoted": False,
+                "promotion_reason": "not_selected",
+            }
+        )
+    if not discovery_results:
+        raise SourceError("Tier C observation-only OD branch discovery produced no candidate result")
+    branch_discovery_elapsed_seconds = (
+        time.monotonic() - branch_discovery_started_monotonic
+    )
+
+    full_arc_candidate_limit = 4 if fit_integrator_method == "RK4" else 2
+    full_arc_candidate_count = min(full_arc_candidate_limit, len(discovery_results))
+    range_bin_factor = 1.5
+    best_by_range_bin: dict[int, dict[str, Any]] = {}
+    for record in discovery_results:
+        range_au = max(float(record["latest_topocentric_range_au"]), 1.0e-12)
+        range_bin = int(round(math.log(range_au) / math.log(range_bin_factor)))
+        record["range_bin"] = int(range_bin)
+        incumbent = best_by_range_bin.get(range_bin)
+        if incumbent is None or float(record["score"]) < float(incumbent["score"]):
+            best_by_range_bin[range_bin] = record
+    promoted_records = sorted(
+        best_by_range_bin.values(),
+        key=lambda row: float(row["score"]),
+    )[:full_arc_candidate_count]
+    if len(promoted_records) < full_arc_candidate_count:
+        promoted_record_ids = {id(record) for record in promoted_records}
+        for record in sorted(discovery_results, key=lambda row: float(row["score"])):
+            if id(record) not in promoted_record_ids:
+                promoted_records.append(record)
+                promoted_record_ids.add(id(record))
+            if len(promoted_records) >= full_arc_candidate_count:
+                break
+    promoted_ids = {id(record) for record in promoted_records}
+    for record in discovery_results:
+        if id(record) in promoted_ids:
+            record["promoted"] = True
+            record["promotion_reason"] = "best_multi_apparition_candidate_in_range_bin"
+        else:
+            record["promotion_reason"] = "rejected_after_multi_apparition_screening"
+
+    (
+        _,
+        full_arc_mask,
+        full_arc_step_days,
+        full_arc_rtol,
+        full_arc_atol,
+        full_arc_nfev,
+    ) = full_arc_stage_spec
+    full_arc_started_monotonic = time.monotonic()
+    for record in promoted_records:
+        candidate = record["candidate"]
+        seed_scale = record["scale"]
+        full_residual, full_jacobian = state_fit_problem(
+            full_arc_mask,
+            full_arc_step_days,
+            full_arc_rtol,
+            full_arc_atol,
+            trial_timeout_seconds=12.0 if fit_integrator_method == "DOP853" else None,
+        )
+        try:
+            candidate = least_squares(
+                full_residual,
+                bounded_seed(candidate.x),
+                jac=full_jacobian,
+                x_scale=seed_scale,
+                bounds=(state_lower, state_upper),
+                loss="soft_l1",
+                f_scale=1.0,
+                max_nfev=full_arc_nfev,
+            )
+        except Exception:
+            record["promotion_reason"] = "full_pre_cutoff_fit_failed"
+            continue
+        candidate_residual = np.asarray(candidate.fun, dtype=float)
+        candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
+        coarse_results.append(
+            (
+                candidate_cost,
+                candidate,
+                seed_scale,
+                int(record["nfev"]) + int(candidate.nfev),
+            )
+        )
+    full_arc_elapsed_seconds = time.monotonic() - full_arc_started_monotonic
     def angular_quality_from_values(values: Any, mask: Any) -> float:
         mask_arr = np.asarray(mask, dtype=bool)
         if int(np.count_nonzero(mask_arr)) == 0:
@@ -6729,25 +7154,33 @@ def _fit_pre_cutoff_astrometric_state(
         all_rms = float(np.sqrt(np.mean(angular_values * angular_values)))
         return float(score), float(fit_rms), float(holdout_rms), float(all_rms)
 
-    final_refined_seed_count = min(max(2, min(4, int(max_seed_candidates))), len(coarse_results))
+    final_refined_seed_limit = 4 if fit_integrator_method == "RK4" else 2
+    final_refined_seed_count = min(final_refined_seed_limit, len(coarse_results))
+    final_refinement_started_monotonic = time.monotonic()
     for candidate_rank, (_, candidate, seed_scale, _) in enumerate(
         sorted(coarse_results, key=lambda row: row[0])[:final_refined_seed_count],
         start=1,
     ):
-        candidate = least_squares(
-            residuals_for(
-                fit_mask,
-                max_step_override=polish_fit_step_days,
-                rtol_override=polish_fit_rtol,
-                atol_override=polish_fit_atol,
-            ),
-            bounded_seed(candidate.x),
-            x_scale=seed_scale,
-            bounds=(state_lower, state_upper),
-            loss="soft_l1",
-            f_scale=1.0,
-            max_nfev=final_pass_nfev,
+        final_residual, final_jacobian = state_fit_problem(
+            fit_mask,
+            polish_fit_step_days,
+            polish_fit_rtol,
+            polish_fit_atol,
+            trial_timeout_seconds=15.0 if fit_integrator_method == "DOP853" else None,
         )
+        try:
+            candidate = least_squares(
+                final_residual,
+                bounded_seed(candidate.x),
+                jac=final_jacobian,
+                x_scale=seed_scale,
+                bounds=(state_lower, state_upper),
+                loss="soft_l1",
+                f_scale=1.0,
+                max_nfev=final_pass_nfev,
+            )
+        except Exception:
+            continue
         candidate_residual = residuals_for(
             fit_mask,
             max_step_override=polish_fit_step_days,
@@ -6755,10 +7188,13 @@ def _fit_pre_cutoff_astrometric_state(
             atol_override=polish_fit_atol,
         )(candidate.x)
         candidate_cost = float(np.mean(candidate_residual * candidate_residual)) if len(candidate_residual) else float("inf")
-        candidate_score, candidate_fit_rms, candidate_holdout_rms, candidate_all_rms = preforecast_candidate_score(
-            candidate.x,
-            fit_mask,
-        )
+        try:
+            candidate_score, candidate_fit_rms, candidate_holdout_rms, candidate_all_rms = preforecast_candidate_score(
+                candidate.x,
+                fit_mask,
+            )
+        except Exception:
+            continue
         final_candidate_records.append(
             {
                 "rank": int(candidate_rank),
@@ -6778,6 +7214,9 @@ def _fit_pre_cutoff_astrometric_state(
             best_result = candidate
             best_scale = seed_scale
             best_score = candidate_score
+    final_refinement_elapsed_seconds = (
+        time.monotonic() - final_refinement_started_monotonic
+    )
     if best_result is None or best_scale is None:
         raise SourceError("Tier C observation-only OD multistart fit produced no candidate result")
     result = best_result
@@ -6808,14 +7247,17 @@ def _fit_pre_cutoff_astrometric_state(
         if np.array_equal(candidate_mask, fit_mask):
             break
         fit_mask = candidate_mask
+        rejection_residual, rejection_jacobian = state_fit_problem(
+            fit_mask,
+            polish_fit_step_days,
+            polish_fit_rtol,
+            polish_fit_atol,
+            trial_timeout_seconds=15.0 if fit_integrator_method == "DOP853" else None,
+        )
         result = least_squares(
-            residuals_for(
-                fit_mask,
-                max_step_override=polish_fit_step_days,
-                rtol_override=polish_fit_rtol,
-                atol_override=polish_fit_atol,
-            ),
+            rejection_residual,
             bounded_seed(result.x),
+            jac=rejection_jacobian,
             x_scale=x_scale,
             bounds=(state_lower, state_upper),
             loss="soft_l1",
@@ -6833,32 +7275,26 @@ def _fit_pre_cutoff_astrometric_state(
     baseline_exact_rms_objective = float("nan")
     candidate_exact_rms_objective = float("nan")
     try:
-        exact_residual = residuals_for(
+        exact_residual, exact_jacobian = state_fit_problem(
             fit_mask,
-            max_step_override=float(max_step_days),
-            rtol_override=float(integrator_rtol),
-            atol_override=float(integrator_atol),
+            float(max_step_days),
+            float(integrator_rtol),
+            float(integrator_atol),
+            trial_timeout_seconds=20.0 if fit_integrator_method == "DOP853" else None,
         )
-        exact_kwargs: dict[str, Any] = {}
         if fit_integrator_method == "DOP853":
             variational_jacobian_status = "enabled"
-            exact_kwargs["jac"] = residual_jacobian_for(
-                fit_mask,
-                max_step_override=float(max_step_days),
-                rtol_override=float(integrator_rtol),
-                atol_override=float(integrator_atol),
-            )
         else:
             variational_jacobian_status = f"skipped-{fit_integrator_method.lower()}-polish"
         exact_result = least_squares(
             exact_residual,
             bounded_seed(result.x),
+            jac=exact_jacobian,
             x_scale=x_scale,
             bounds=(state_lower, state_upper),
             loss="soft_l1",
             f_scale=1.0,
             max_nfev=exact_pass_nfev,
-            **exact_kwargs,
         )
         exact_polish_nfev = int(exact_result.nfev)
         baseline_exact_residual = np.asarray(exact_residual(result.x), dtype=float)
@@ -7230,7 +7666,12 @@ def _fit_pre_cutoff_astrometric_state(
     forecast_force_neo_override: Any | None = None
     joint_state_covariance: Any | None = None
     joint_force_fit_success = False
-    if include_standard_nongrav and int(np.count_nonzero(fit_mask)) >= 18 and float(obs_jd[-1] - obs_jd[0]) >= 30.0:
+    if (
+        include_standard_nongrav
+        and od_preforecast_gate_passed
+        and int(np.count_nonzero(fit_mask)) >= 18
+        and float(obs_jd[-1] - obs_jd[0]) >= 30.0
+    ):
         nominal_force = np.asarray(
             [
                 float(neo.physical.non_grav_a1_au_d2 or 0.0),
@@ -7249,78 +7690,128 @@ def _fit_pre_cutoff_astrometric_state(
             trial = nominal_force + np.asarray(params_scaled, dtype=float) * force_scale
             return _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
 
-        def force_trial_residuals(joint_parameters: Any) -> Any:
-            nonlocal variational_neo
-            joint = np.asarray(joint_parameters, dtype=float)
-            if joint.shape != (9,) or not np.all(np.isfinite(joint)):
-                return np.full(2 * int(np.count_nonzero(force_fit_mask)), 1.0e8, dtype=float)
-            trial_state = joint[:6]
-            trial = nominal_force + joint[6:9] * force_scale
-            if (
-                np.any(np.abs(trial) > force_limit)
-            ):
-                return np.full(2 * int(np.count_nonzero(force_fit_mask)), 1.0e8, dtype=float)
-            trial_neo = _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
-            variational_neo = trial_neo
-            pred = predict_unit(
-                trial_state,
-                mask=force_fit_mask,
-                max_step_override=float(max_step_days),
-                rtol_override=float(integrator_rtol),
-                atol_override=float(integrator_atol),
-                neo_override=trial_neo,
-            )
-            delta = pred - los[force_fit_mask]
-            use_sigma_ra = sigma_ra_arcsec[force_fit_mask]
-            use_sigma_dec = sigma_dec_arcsec[force_fit_mask]
-            use_sigma_corr = sigma_correlation[force_fit_mask]
-            use_bias_east = fit_bias_east[force_fit_mask]
-            use_bias_north = fit_bias_north[force_fit_mask]
-            out: list[float] = []
-            for idx, (east, north) in enumerate(force_bases):
-                east_residual = (
-                    float(np.dot(delta[idx], east) * ARCSEC_PER_RAD)
-                    - float(use_bias_east[idx])
-                )
-                north_residual = (
-                    float(np.dot(delta[idx], north) * ARCSEC_PER_RAD)
-                    - float(use_bias_north[idx])
-                )
-                east_normalized = east_residual / max(
-                    float(use_sigma_ra[idx]),
-                    1.0e-300,
-                )
-                north_normalized = (
-                    north_residual / max(float(use_sigma_dec[idx]), 1.0e-300)
-                    - float(use_sigma_corr[idx]) * east_normalized
-                ) / math.sqrt(
-                    max(1.0 - float(use_sigma_corr[idx]) ** 2, 1.0e-6)
-                )
-                out.append(east_normalized)
-                out.append(north_normalized)
-            return np.asarray(out, dtype=float)
+        force_trial_cache: dict[str, Any] = {}
 
-        def force_trial_jacobian(joint_parameters: Any) -> Any:
+        def evaluate_force_trial(joint_parameters: Any) -> tuple[Any, Any]:
             nonlocal variational_neo, variational_jacobian_status, variational_jacobian_eval_count, variational_jacobian_failure
             joint = np.asarray(joint_parameters, dtype=float)
+            cached_joint = force_trial_cache.get("joint")
+            if cached_joint is not None and np.array_equal(joint, cached_joint):
+                return force_trial_cache["residual"], force_trial_cache["jacobian"]
+            row_count = 2 * int(np.count_nonzero(force_fit_mask))
             if joint.shape != (9,) or not np.all(np.isfinite(joint)):
-                return np.zeros((2 * int(np.count_nonzero(force_fit_mask)), 9), dtype=float)
+                residual = np.full(row_count, 1.0e6, dtype=float)
+                jacobian = np.zeros((row_count, 9), dtype=float)
+                force_trial_cache.update(
+                    {
+                        "joint": joint.copy(),
+                        "residual": residual,
+                        "jacobian": jacobian,
+                    }
+                )
+                return residual, jacobian
             trial = nominal_force + joint[6:9] * force_scale
             if np.any(np.abs(trial) > force_limit):
-                return np.zeros((2 * int(np.count_nonzero(force_fit_mask)), 9), dtype=float)
-            variational_neo = _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
-            states, sensitivities = propagate_to_observations_with_force_sensitivities(
-                joint[:6],
-                force_fit_mask,
-                force_scale,
-                max_step_override=float(max_step_days),
-                rtol_override=float(integrator_rtol),
-                atol_override=float(integrator_atol),
+                residual = np.full(row_count, 1.0e6, dtype=float)
+                jacobian = np.zeros((row_count, 9), dtype=float)
+                force_trial_cache.update(
+                    {
+                        "joint": joint.copy(),
+                        "residual": residual,
+                        "jacobian": jacobian,
+                    }
+                )
+                return residual, jacobian
+            trial_neo = _neo_with_non_grav_parameters(neo, float(trial[0]), float(trial[1]), float(trial[2]))
+            variational_neo = trial_neo
+            try:
+                states, sensitivities = propagate_to_observations_with_force_sensitivities(
+                    joint[:6],
+                    force_fit_mask,
+                    force_scale,
+                    max_step_override=float(max_step_days),
+                    rtol_override=float(integrator_rtol),
+                    atol_override=float(integrator_atol),
+                    deadline_monotonic=time.monotonic() + 20.0,
+                )
+                use_observer = observer[force_fit_mask]
+                use_observer_velocity = observer_velocity[force_fit_mask]
+                pos = np.asarray(states[:, :3], dtype=float)
+                vel = np.asarray(states[:, 3:6], dtype=float)
+                emit_pos = pos.copy()
+                for _ in range(3):
+                    rel_iter = emit_pos - use_observer
+                    light_time_days = (
+                        np.linalg.norm(rel_iter, axis=1)
+                        / max(c_au_d, 1.0e-300)
+                    )
+                    emit_pos = pos - vel * light_time_days[:, None]
+                rel = emit_pos - use_observer
+                unit = rel / np.maximum(
+                    np.linalg.norm(rel, axis=1)[:, None],
+                    1.0e-300,
+                )
+                pred = _apply_first_order_aberration(
+                    unit,
+                    use_observer_velocity,
+                )
+                delta = pred - los[force_fit_mask]
+                use_sigma_ra = sigma_ra_arcsec[force_fit_mask]
+                use_sigma_dec = sigma_dec_arcsec[force_fit_mask]
+                use_sigma_corr = sigma_correlation[force_fit_mask]
+                use_bias_east = fit_bias_east[force_fit_mask]
+                use_bias_north = fit_bias_north[force_fit_mask]
+                out: list[float] = []
+                for idx, (east, north) in enumerate(force_bases):
+                    east_residual = (
+                        float(np.dot(delta[idx], east) * ARCSEC_PER_RAD)
+                        - float(use_bias_east[idx])
+                    )
+                    north_residual = (
+                        float(np.dot(delta[idx], north) * ARCSEC_PER_RAD)
+                        - float(use_bias_north[idx])
+                    )
+                    east_normalized = east_residual / max(
+                        float(use_sigma_ra[idx]),
+                        1.0e-300,
+                    )
+                    north_normalized = (
+                        north_residual / max(float(use_sigma_dec[idx]), 1.0e-300)
+                        - float(use_sigma_corr[idx]) * east_normalized
+                    ) / math.sqrt(
+                        max(1.0 - float(use_sigma_corr[idx]) ** 2, 1.0e-6)
+                    )
+                    out.append(east_normalized)
+                    out.append(north_normalized)
+                residual = np.asarray(out, dtype=float)
+                jacobian = apparent_residual_jacobian(
+                    states,
+                    sensitivities,
+                    force_fit_mask,
+                )
+                variational_jacobian_eval_count += 1
+                variational_jacobian_status = (
+                    "accepted_analytic_state_a1_a2_a3_cached_light_time_aberration"
+                )
+                variational_jacobian_failure = ""
+            except Exception as exc:
+                variational_jacobian_failure = str(exc)
+                residual = np.full(row_count, 1.0e6, dtype=float)
+                jacobian = np.zeros((row_count, 9), dtype=float)
+            force_trial_cache.update(
+                {
+                    "joint": joint.copy(),
+                    "residual": residual,
+                    "jacobian": jacobian,
+                }
             )
-            variational_jacobian_eval_count += 1
-            variational_jacobian_status = "accepted_analytic_state_a1_a2_a3_light_time_aberration"
-            variational_jacobian_failure = ""
-            return apparent_residual_jacobian(states, sensitivities, force_fit_mask)
+            return residual, jacobian
+
+        def force_trial_residuals(joint_parameters: Any) -> Any:
+            return evaluate_force_trial(joint_parameters)[0]
+
+        def force_trial_jacobian(joint_parameters: Any) -> Any:
+            return evaluate_force_trial(joint_parameters)[1]
 
         def force_trial_rms(trial_state: Any, trial_neo: Any, mask: Any) -> float:
             east_values, north_values = residual_components_arcsec(trial_state, neo_override=trial_neo)
@@ -7344,7 +7835,7 @@ def _fit_pre_cutoff_astrometric_state(
                 loss="soft_l1",
                 f_scale=1.0,
                 jac=force_trial_jacobian,
-                max_nfev=max(80, min(max(int(fit_max_nfev) * 2, 80), 160)),
+                max_nfev=max(12, min(int(fit_max_nfev), 24)),
             )
             trial_state = np.asarray(force_fit.x[:6], dtype=float)
             force_scaled = np.asarray(force_fit.x[6:9], dtype=float)
@@ -7511,6 +8002,11 @@ def _fit_pre_cutoff_astrometric_state(
             force_parameter_fit_status = f"attempted_failed: {exc}"
             force_parameter_gate_status = "rejected"
             force_parameter_gate_failures.append("force parameter trial failed")
+    elif include_standard_nongrav and not od_preforecast_gate_passed:
+        force_parameter_fit_status = (
+            "skipped-preforecast-optical-od-or-range-branch-gate-rejected"
+        )
+        force_parameter_gate_status = "not_applicable-preforecast-gate-rejected"
     elif include_standard_nongrav:
         force_parameter_fit_status = "skipped-insufficient-arc-for-force-parameter-fit"
 
@@ -7837,6 +8333,9 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_fit_variational_equations_status": variational_jacobian_status,
         "astrometry_fit_variational_equations_failure": variational_jacobian_failure,
         "astrometry_fit_variational_jacobian_eval_count": int(variational_jacobian_eval_count),
+        "astrometry_fit_variational_failed_trial_state_count": int(
+            variational_failed_trial_state_count
+        ),
         "astrometry_fit_jacobian_model": "analytic_nbody_gr_nongrav_stm_plus_iterated_light_time_and_aberration_partials",
         "astrometry_fit_acceleration_strategy": "coarse_short_arc_to_exact_forecast_model_polish",
         "astrometry_fit_exact_polish_status": exact_polish_status,
@@ -7956,6 +8455,43 @@ def _fit_pre_cutoff_astrometric_state(
         "astrometry_fit_polish_step_days": float(polish_fit_step_days),
         "astrometry_fit_polish_rtol": float(polish_fit_rtol),
         "astrometry_fit_polish_atol": float(polish_fit_atol),
+        "astrometry_fit_stage_timing_seconds": {
+            "endpoint_shooting": float(shooting_elapsed_seconds),
+            "short_arc_and_multi_apparition_screen": float(
+                branch_discovery_elapsed_seconds
+            ),
+            "full_pre_cutoff": float(full_arc_elapsed_seconds),
+            "final_refinement": float(final_refinement_elapsed_seconds),
+        },
+        "astrometry_fit_multi_apparition_screen_method": (
+            "single_state_only_nbody_forward_score_after_short_arc_fit"
+            if fit_integrator_method == "DOP853"
+            else "rk4_differential_correction"
+        ),
+        "astrometry_fit_multi_apparition_screen_timeout_seconds": (
+            8.0 if fit_integrator_method == "DOP853" else 0.0
+        ),
+        "astrometry_fit_branch_discovery_count": int(len(discovery_results)),
+        "astrometry_fit_branch_discovery_records": [
+            {
+                "seed_rank": int(record["seed_rank"]),
+                "multi_apparition_score": float(record["score"]),
+                "multi_apparition_nfev": int(record["nfev"]),
+                "latest_topocentric_range_au": float(
+                    record["latest_topocentric_range_au"]
+                ),
+                "range_bin": int(record["range_bin"]),
+                "promoted_to_full_arc": bool(record["promoted"]),
+                "promotion_reason": str(record["promotion_reason"]),
+            }
+            for record in discovery_results
+        ],
+        "astrometry_fit_branch_promotion_method": (
+            "best_multi_apparition_candidate_per_log_range_bin_then_score"
+        ),
+        "astrometry_fit_branch_range_bin_factor": float(range_bin_factor),
+        "astrometry_fit_full_arc_promoted_count": int(len(promoted_records)),
+        "astrometry_fit_full_arc_completed_count": int(len(coarse_results)),
         "astrometry_fit_coarse_seed_evaluations": int(len(coarse_results)),
         "astrometry_fit_coarse_best_cost": float(min((row[0] for row in coarse_results), default=float("nan"))),
         "astrometry_fit_coarse_max_nfev": int(coarse_pass_nfev),
@@ -8317,6 +8853,7 @@ def _integrate_cascade_dynamics(
     reset_jds: list[float],
     include_relativity: bool,
     include_standard_nongrav: bool,
+    deadline_monotonic: float | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     import numpy as np
 
@@ -8355,6 +8892,11 @@ def _integrate_cascade_dynamics(
     sun_runtime = perturber_runtime.get("sun")
 
     def rhs(t_jd: float, y: Any) -> Any:
+        if (
+            deadline_monotonic is not None
+            and time.monotonic() > float(deadline_monotonic)
+        ):
+            raise TimeoutError("state propagation exceeded its runtime guard")
         r = np.asarray(y[:3], dtype=float)
         v = np.asarray(y[3:], dtype=float)
         if frame == "barycentric":
