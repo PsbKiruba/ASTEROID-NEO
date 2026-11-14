@@ -451,6 +451,10 @@ def find_default_bundle() -> Path:
             (resolved / "report.json").exists()
             and (resolved / "table_dynamical_integrator_timeseries.csv").exists()
         ):
+            try:
+                load_run(resolved)
+            except (ValueError, OSError, KeyError, neo.SchemaValidationError):
+                continue
             return resolved
     raise FileNotFoundError("No complete ASTEROID-NEO output bundle was found")
 
@@ -1855,15 +1859,8 @@ class DetailPanel(QWidget):
         protocol = str(nd.get("forecast_protocol", "n/a")).replace("_", " ")
         future_use = str(nd.get("future_object_state_use", "n/a")).replace("_", " ")
         hypothesis_role = str(nd.get("hypothesis_layer_role", "diagnostic only")).replace("_", " ")
-        tier_c_status = str(
-            nd.get("tier_c_trust_status", nd.get("od_preforecast_gate_status", "n/a"))
-        ).replace("_", " ")
         holdout_samples = int(float(nd.get("validation_sample_count", dyn.get("n_samples", len(data.jd))) or 0))
         cad_anchor_rmse = nd.get("cad_anchor_integrated_rmse_km", dyn.get("validation_rmse_km", float("nan")))
-        branch_status = str(nd.get("astrometry_branch_ambiguity_status", "n/a")).replace("_", " ")
-        branch_spread = _fmt_km(float(nd.get("astrometry_branch_cutoff_position_spread_km", float("nan"))))
-        branch_velocity = float(nd.get("astrometry_branch_cutoff_velocity_spread_m_s", float("nan")))
-        branch_velocity_text = "n/a" if not math.isfinite(branch_velocity) else f"{branch_velocity:.3g} m/s"
         self.trust_cards: dict[str, StatCard] = {
             "tier": StatCard("Forecast Tier", forecast_tier, "#ffe8a3"),
             "mode": StatCard("Prediction Mode", prediction_mode.replace("_", " "), "#ffd166"),
@@ -1873,14 +1870,10 @@ class DetailPanel(QWidget):
             "refresh": StatCard("State Refresh", refresh_text, "#ffb703"),
             "future_use": StatCard("Future States", future_use, "#a3cef1"),
             "hypothesis": StatCard("PDF Layer", hypothesis_role, "#ffe8a3"),
-            "tier_c_status": StatCard("Tier C Trust", tier_c_status, "#ff7b93"),
             "val_rmse": StatCard("Validation RMSE", _fmt_km(float(dyn.get("validation_rmse_km", float("nan")))), "#a8dadc"),
             "cad_error": StatCard("Nearest CAD Error", _fmt_km(float(dyn.get("cad_validation_error_km", float("nan")))), "#7df9ff"),
             "cad_rmse": StatCard("CAD Anchor RMSE", _fmt_km(float(cad_anchor_rmse)), "#b8f2e6"),
             "cadence": StatCard("Sample Cadence", cadence, "#cdb4db"),
-            "branch_status": StatCard("Branch Stability", branch_status, "#f7d6e0"),
-            "branch_spread": StatCard("Branch Spread", branch_spread, "#ffb703"),
-            "branch_velocity": StatCard("Branch Drift", branch_velocity_text, "#e9c46a"),
             "global_gate": StatCard("Global Forecast Gate", _fmt_gate(nd.get("global_residual_gate_accepted")), "#f4a261"),
             "local_gate": StatCard("Local Sample Gate", _fmt_gate(nd.get("local_gate_accepted")), "#e9c46a"),
             "tf_gate": StatCard("CAD Reconstruction Gate", _fmt_gate(nd.get("tensorflow_continuous_anchor_gate_accepted")), "#d8a2ff"),
