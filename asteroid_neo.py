@@ -90,7 +90,12 @@ def validate_json_artifact(path: Path) -> None:
             raise SchemaValidationError(f'{path} must contain a JSON object')
         validate_report_dict(payload)
         return
-    schema = JSON_ARTIFACT_SCHEMAS.get(path.name)
+    study_schemas = {
+        'study_plan.json': {'root': dict, 'required': {'scope', 'rule', 'axes', 'jobs', 'rationale'}},
+        'study_results.json': {'root': dict},
+        'convergence_report.json': {'root': dict, 'required': {'passed', 'checks', 'results', 'plan'}},
+    }
+    schema = study_schemas.get(path.name, JSON_ARTIFACT_SCHEMAS.get(path.name))
     if schema is None:
         raise SchemaValidationError(f'{path} has no registered JSON artifact schema')
     root_type = schema['root']
@@ -2246,6 +2251,10 @@ def _hypothesis_cascade_clone_score(samples: Any, labels: list[str], nominal: di
     return np.log10(1.0 + np.abs(gi_n)) + np.log10(1.0 + np.abs(oi_n)) + np.log10(1.0 + np.abs(cascade_first)) + np.log10(1.0 + nongrav)
 
 def _write_uncertainty_propagation(output_dir: Path, neo: NEOObject, hypothesis: HypothesisTerms, geo: HorizonsVectors, helio: HorizonsVectors, anchor_rows: list[dict[str, Any]], sample_count: int, numerical_diagnostics: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    if numerical_diagnostics.get('forecast_tier') in {'A', 'B'}:
+        numerical_diagnostics['covariance_uncertainty_status'] = 'unavailable_no_validated_initial_state_covariance_propagated_with_forecast_model'
+        numerical_diagnostics['forecast_uncertainty_coverage_validated'] = False
+        return [], [], []
     import csv
     import numpy as np
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2288,8 +2297,8 @@ def _write_uncertainty_propagation(output_dir: Path, neo: NEOObject, hypothesis:
         z_var = float(np.var(score_z))
         beta = float(np.cov(clone_delta, score_z, bias=True)[0, 1] / max(z_var, 1e-12))
         hypothesis_delta = clone_delta + beta * score_z
-        cov_centered = cad_km + clone_delta
-        hyp_centered = cad_km + hypothesis_delta
+        cov_centered = nominal_distance + clone_delta
+        hyp_centered = nominal_distance + hypothesis_delta
         cov_q = np.quantile(cov_centered, [0.05, 0.16, 0.5, 0.84, 0.95])
         hyp_q = np.quantile(hyp_centered, [0.05, 0.16, 0.5, 0.84, 0.95])
         cov_width90 = float(cov_q[4] - cov_q[0])
@@ -2890,6 +2899,7 @@ def _integrate_cascade_dynamics(neo: NEOObject, hypothesis: HypothesisTerms, jd:
     gr_norms: list[float] = []
     nongrav_norms: list[float] = []
     earth_j2_norms: list[float] = []
+    dense_segments = []
     reset_indices: set[int] = set()
     if segment_days and float(segment_days) > 0.0:
         last_jd = float(jd_arr[0])
@@ -2967,10 +2977,11 @@ def _integrate_cascade_dynamics(neo: NEOObject, hypothesis: HypothesisTerms, jd:
             if end <= start:
                 continue
             t_eval = jd_arr[start:end + 1]
-            sol = solve_ivp(rhs, (float(t_eval[0]), float(t_eval[-1])), state[start], method='DOP853', t_eval=t_eval, rtol=float(integrator_rtol), atol=float(integrator_atol), max_step=max_step)
+            sol = solve_ivp(rhs, (float(t_eval[0]), float(t_eval[-1])), state[start], method='DOP853', t_eval=t_eval, dense_output=True, rtol=float(integrator_rtol), atol=float(integrator_atol), max_step=max_step)
             if not sol.success:
                 raise SourceError(f'DOP853 integration failed: {sol.message}')
             state[start:end + 1] = sol.y.T
+            dense_segments.append((float(t_eval[0]), float(t_eval[-1]), sol.sol))
     else:
         for i in range(1, len(jd_arr)):
             if i in reset_indices:
@@ -3012,6 +3023,7 @@ def _integrate_cascade_dynamics(neo: NEOObject, hypothesis: HypothesisTerms, jd:
         else:
             earth_j2_norms.append(0.0)
     diagnostics = {'integrator_substep_max_days': float(max_step), 'integrator_method': method, 'integrator_rtol': float(integrator_rtol), 'integrator_atol': float(integrator_atol), 'dynamics_frame': frame, 'nbody_perturber_count': float(len(perturbers)), 'nbody_perturbers': ','.join(perturbers.keys()), 'nbody_force_model': 'barycentric direct N-body accelerations from Horizons vectors' if frame == 'barycentric' else 'heliocentric indirect third-body perturbations from Horizons planet vectors', 'state_refresh_count': float(len(reset_indices)), 'state_refresh_indices': sorted((int(i) for i in reset_indices)), 'state_refresh_segment_days': float(segment_days), 'state_refresh_reset_jds': [float(value) for value in reset_jds], 'cascade_vector_weight_velocity': float(weights[0]), 'cascade_vector_weight_radial': float(weights[1]), 'cascade_vector_weight_normal': float(weights[2]), 'cascade_acceleration_source': 'SBDB A1/A2/A3 norm' if cascade_accel_au_d2 is None else 'user-specified', 'cascade_acceleration_au_d2_median': float(np.median(cascade_norms)) if cascade_norms else 0.0, 'cascade_acceleration_au_d2_max': float(np.max(cascade_norms)) if cascade_norms else 0.0, 'solar_relativity_enabled': bool(include_relativity), 'solar_gr_acceleration_au_d2_median': float(np.median(gr_norms)) if gr_norms else 0.0, 'solar_gr_acceleration_au_d2_max': float(np.max(gr_norms)) if gr_norms else 0.0, 'standard_nongrav_enabled': bool(include_standard_nongrav), 'standard_nongrav_acceleration_au_d2_median': float(np.median(nongrav_norms)) if nongrav_norms else 0.0, 'standard_nongrav_acceleration_au_d2_max': float(np.max(nongrav_norms)) if nongrav_norms else 0.0, 'earth_j2_enabled': bool('earth' in perturber_runtime), 'earth_j2_model': 'J2_about_J2000_Earth_pole', 'earth_j2_acceleration_au_d2_median': float(np.median(earth_j2_norms)) if earth_j2_norms else 0.0, 'earth_j2_acceleration_au_d2_max': float(np.max(earth_j2_norms)) if earth_j2_norms else 0.0, 'phase_warp_gain': float(phase_warp_gain), 'phase_warp_application': 'discrete-rk4-position-warp' if method == 'RK4' else 'continuous-adaptive-acceleration-modulation', 'phase_acceleration_au_d2_median': float(np.median(phase_norms)) if phase_norms else 0.0, 'phase_acceleration_au_d2_max': float(np.max(phase_norms)) if phase_norms else 0.0}
+    diagnostics['_dense_segments'] = dense_segments
     return (state, diagnostics)
 
 def _force_component_vectors_au_d2(neo: Any, hypothesis: HypothesisTerms, jd_tdb: float, state_au_d: Any, perturbers: dict[str, dict[str, Any]], frame: str, weights: tuple[float, float, float], cascade_accel_au_d2: float | None, phase_warp_gain: float, include_relativity: bool, include_standard_nongrav: bool) -> dict[str, Any]:
@@ -3062,7 +3074,7 @@ def _write_dynamics_tables(output_dir: Path, meta: dict[str, Any], integrated_st
     paths: list[str] = []
     jd = np.asarray(meta['jd'], dtype=float)
     calendar = list(meta['calendar'])
-    state = np.asarray(integrated_state, dtype=float)
+    state = np.asarray(meta.get('export_heliocentric_state', integrated_state), dtype=float)
     dist = np.asarray(integrated_distance_au, dtype=float)
     residual = np.asarray(residual_km, dtype=float)
     validation_mask = np.asarray(meta.get('forecast_validation_mask', np.ones(len(jd), dtype=bool)), dtype=bool)
@@ -3450,6 +3462,26 @@ def _write_dynamics_plots(output_dir: Path, neo: NEOObject, hypothesis: Hypothes
     figures.append(str(caption_path))
     return figures
 
+def _time_average(jd, values):
+    import numpy as np
+    times = np.asarray(jd, dtype=float)
+    values = np.asarray(values, dtype=float)
+    if len(times) < 2 or np.any(np.diff(times) <= 0) or not np.all(np.isfinite(values)):
+        raise SourceError('Time-weighted validation requires finite values and increasing epochs')
+    return float(np.trapezoid(values, times - times[0]) / (times[-1] - times[0]))
+
+
+def _state_range_at_epoch(jd, states, earth, epoch):
+    import numpy as np
+    from scipy.interpolate import CubicHermiteSpline, CubicSpline
+    if not jd[0] <= epoch <= jd[-1]:
+        raise SourceError('Encounter epoch lies outside propagated interval')
+    times = np.asarray(jd) - jd[0]
+    position = CubicHermiteSpline(times, states[:, :3], states[:, 3:], axis=0)(epoch - jd[0])
+    observer = CubicSpline(times, earth, axis=0)(epoch - jd[0])
+    return float(np.linalg.norm(position - observer) * AU_KM)
+
+
 def run_dynamical_propagation(neo: NEOObject, hypothesis: HypothesisTerms, target: str, date_min: str, date_max: str, horizons_step: str, output_dir: Path, refine_step: str='1h', refine_window_days: float=5.0, refine: bool=True, uncertainty_samples: int=768, cascade_vector_weights: str='1,0,1', integrator_max_step_days: float=0.125, phase_warp_gain: float=1.0, cascade_accel_au_d2: float | None=None, nbody_bodies: str='mercury,venus,earth,moon,mars,jupiter,saturn,uranus,neptune,ceres,pallas,vesta', dynamics_frame: str='barycentric', integrator_method: str='DOP853', integrator_rtol: float=1e-11, integrator_atol: float=1e-13, state_refresh_days: float=0.0, post_encounter_reset_days: float=0.0, validation_start_date: str | None=None, forecast_tier: str='auto', include_relativity: bool=True, include_standard_nongrav: bool=True, generate_plots: bool=True) -> DynamicalPropagationReport:
     import numpy as np
     geo = fetch_horizons_vectors(target, '500@399', date_min, date_max, horizons_step)
@@ -3552,6 +3584,7 @@ def run_dynamical_propagation(neo: NEOObject, hypothesis: HypothesisTerms, targe
         validation_mask = jd >= validation_start_jd
     integrated_state, dyn_diag = _integrate_cascade_dynamics(dynamics_neo, hypothesis, jd, initial_state, reference_state_for_integrator, perturbers, frame, weights, integrator_max_step_days, phase_warp_gain, cascade_accel_au_d2, integrator_method, integrator_rtol, integrator_atol, state_refresh_days, reset_jds, include_relativity, include_standard_nongrav)
     integrated_convention_diagnostics = _audit_state_conventions(frame, jd, integrated_state, observer_au=earth_for_distance)
+    dense_segments = dyn_diag.pop('_dense_segments', [])
     dyn_diag['state_convention_status'] = 'accepted'
     dyn_diag['reference_state_convention'] = reference_convention_diagnostics
     dyn_diag['integrated_state_convention'] = integrated_convention_diagnostics
@@ -3569,8 +3602,21 @@ def run_dynamical_propagation(neo: NEOObject, hypothesis: HypothesisTerms, targe
         raise SourceError('validation-start-date left no samples for holdout validation')
     validation_indices = np.flatnonzero(validation_mask)
     validation_residual_km = residual_km[validation_mask]
-    mae_km = float(np.mean(np.abs(validation_residual_km)))
-    rmse_km = float(np.sqrt(np.mean(validation_residual_km * validation_residual_km)))
+    validation_times = jd[validation_mask]
+    mae_km = _time_average(validation_times, np.abs(validation_residual_km))
+    rmse_km = math.sqrt(_time_average(validation_times, validation_residual_km ** 2))
+    position_error_km = np.linalg.norm(integrated_state[:, :3] - reference_state[:, :3], axis=1) * AU_KM
+    velocity_error_km_s = np.linalg.norm(integrated_state[:, 3:] - reference_state[:, 3:], axis=1) * AU_KM / SECONDS_PER_DAY
+    dyn_diag['position_rmse_km'] = math.sqrt(_time_average(validation_times, position_error_km[validation_mask] ** 2))
+    dyn_diag['velocity_rmse_km_s'] = math.sqrt(_time_average(validation_times, velocity_error_km_s[validation_mask] ** 2))
+    dyn_diag['validation_weighting'] = 'trapezoidal_time_integral'
+    export_state = integrated_state.copy()
+    if frame == 'barycentric':
+        export_state[:, :3] -= np.asarray(perturbers['sun']['positions_au'])
+        export_state[:, 3:] -= np.asarray(perturbers['sun']['velocities_au_d'])
+    meta['export_heliocentric_state'] = export_state
+    dyn_diag['timeseries_state_origin'] = 'SUN'
+    dyn_diag['timeseries_state_frame'] = 'J2000_ecliptic'
     true_min_idx = int(validation_indices[int(np.argmin(horizons_dist_au[validation_mask]))])
     pred_min_idx = int(validation_indices[int(np.argmin(integrated_dist_au[validation_mask]))])
     nearest_error_km = float((integrated_dist_au[pred_min_idx] - horizons_dist_au[pred_min_idx]) * AU_KM)
@@ -3623,7 +3669,7 @@ def run_dynamical_propagation(neo: NEOObject, hypothesis: HypothesisTerms, targe
     dyn_diag['validation_start_date_tdb'] = str(meta['calendar'][int(validation_indices[0])])
     dyn_diag['validation_sample_count'] = int(np.sum(validation_mask))
     dyn_diag['validation_sample_fraction'] = float(np.mean(validation_mask))
-    dyn_diag['forecast_lead_time_days'] = pre_cutoff_arc_days
+    dyn_diag['forecast_lead_time_days'] = float(jd[-1] - jd[0])
     dyn_diag['forecast_span_days'] = float(float(jd[-1]) - float(jd[0]))
     dyn_diag['source_arc_span_days'] = float(float(jd[-1]) - source_arc_start_jd)
     dyn_diag['future_object_state_use'] = future_object_state_use
@@ -3633,11 +3679,32 @@ def run_dynamical_propagation(neo: NEOObject, hypothesis: HypothesisTerms, targe
     meta['forecast_validation_mask'] = validation_mask
     meta['forecast_days_since_origin'] = jd - float(jd[0])
     anchor_rows: list[dict[str, Any]] = []
+    from scipy.interpolate import CubicSpline
+    from scipy.optimize import minimize_scalar
+    earth_interp = CubicSpline(jd - jd[0], earth_for_distance, axis=0)
+    def encounter_range(epoch):
+        for start, end, solution in dense_segments:
+            if start <= epoch <= end:
+                return float(np.linalg.norm(solution(epoch)[:3] - earth_interp(epoch - jd[0])) * AU_KM)
+        return _state_range_at_epoch(jd, integrated_state, earth_for_distance, epoch)
+    dyn_diag['cad_evaluation_method'] = 'DOP853_dense_state' if dense_segments else 'cubic_Hermite_state'
+    if neo.close_approaches:
+        nearest_cad = min(neo.close_approaches, key=lambda ca: ca.distance_au)
+        lo = max(float(jd[0]), nearest_cad.jd_tdb - 1.0)
+        hi = min(float(jd[-1]), nearest_cad.jd_tdb + 1.0)
+        if hi > lo:
+            closest = minimize_scalar(lambda offset: encounter_range(lo + offset), bounds=(0.0, hi-lo), method='bounded', options={'xatol': 1e-9})
+            dyn_diag['closest_approach_jd_tdb'] = float(lo + closest.x)
+            dyn_diag['closest_approach_distance_km'] = float(closest.fun)
+            dyn_diag['closest_approach_epoch_error_seconds'] = float((lo + closest.x - nearest_cad.jd_tdb) * SECONDS_PER_DAY)
+            dyn_diag['closest_approach_distance_error_km'] = float(closest.fun - nearest_cad.distance_au * AU_KM)
     for i, ca in enumerate(neo.close_approaches, start=1):
         cad_jd = float(ca.jd_tdb)
         idx = int(np.argmin(np.abs(jd - cad_jd)))
-        integrated_at_cad = float(np.interp(cad_jd, jd, integrated_dist_au) * AU_KM)
-        horizons_at_cad = float(np.interp(cad_jd, jd, horizons_dist_au) * AU_KM)
+        if not float(jd[0]) <= cad_jd <= float(jd[-1]):
+            continue
+        integrated_at_cad = encounter_range(cad_jd)
+        horizons_at_cad = _state_range_at_epoch(jd, reference_state, earth_for_distance, cad_jd)
         cad_km = float(ca.distance_au * AU_KM)
         anchor_rows.append({'anchor_id': i, 'cad_date_tdb': ca.calendar_date_tdb, 'cad_jd_tdb': cad_jd, 'cad_distance_km': cad_km, 'integrated_distance_km': integrated_at_cad, 'integrated_minus_cad_km': integrated_at_cad - cad_km, 'horizons_interpolated_distance_km': horizons_at_cad, 'horizons_interpolated_minus_cad_km': horizons_at_cad - cad_km, 'nearest_sample_date_tdb': meta['calendar'][idx], 'nearest_sample_offset_hours': float((jd[idx] - cad_jd) * 24.0), 'in_forecast_validation_window': bool(cad_jd >= validation_start_jd), 'v_rel_km_s': ca.v_rel_km_s, 'orbit_id': ca.orbit_id})
     scored_anchor_rows = [row for row in anchor_rows if bool(row.get('in_forecast_validation_window', True))]

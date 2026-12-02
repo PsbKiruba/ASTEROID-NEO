@@ -205,6 +205,8 @@ def _state_convention(report: dict[str, Any]) -> tuple[str, str] | None:
     convention = diagnostics.get("integrated_state_convention") or {}
     frame_name = str(convention.get("state_frame") or "").strip().lower()
     origin_name = str(convention.get("state_origin") or "").strip().lower()
+    origin_name = str(diagnostics.get('timeseries_state_origin', origin_name)).lower()
+    frame_name = str(diagnostics.get('timeseries_state_frame', frame_name)).lower()
     if "ecliptic" in frame_name:
         spice_frame = "ECLIPJ2000"
     elif frame_name in {"j2000", "icrf", "j2000_equatorial"}:

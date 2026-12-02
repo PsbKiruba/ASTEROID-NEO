@@ -8,7 +8,7 @@ import math
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +59,8 @@ class BenchmarkThresholds:
     independent_holdout_min_validation_samples: int = 365
     independent_holdout_min_lead_days: float = 365.0
     independent_holdout_max_state_refresh_count: float = 0.0
+    position_rmse_km_max: float = 500000.0
+    velocity_rmse_km_s_max: float = 0.1
     sensitivity_rmse_relative_drift_max: float = 0.15
     sensitivity_cad_anchor_rmse_relative_drift_max: float = 0.1
 DEFAULT_TARGETS = [BenchmarkTarget('apophis', '99942', '2026-04-27', '2030-12-31', require_cad_anchor=True)]
@@ -68,6 +70,11 @@ DEFAULT_PROFILES = [BenchmarkProfile(label='tier_a_reconstruct_30d', horizons_st
 
 def _slug(text: str) -> str:
     return ''.join((ch.lower() if ch.isalnum() else '_' for ch in text)).strip('_')
+
+DEFAULT_PROFILES += [replace(p, label=p.label + '_sensitivity', horizons_step='12h',
+                            refine_step='15m', integrator_rtol=1e-12,
+                            integrator_atol=1e-14, integrator_max_step_days=0.0625)
+                     for p in list(DEFAULT_PROFILES)]
 
 def _float_or_nan(value: Any) -> float:
     try:
@@ -114,7 +121,7 @@ def _jd_to_date(jd_value: float) -> str:
 
 def _pass_metric(value: float, limit: float) -> bool | str:
     if not _finite(value):
-        return 'n/a'
+        return False
     return bool(value <= limit)
 
 def _profile_command(target: BenchmarkTarget, profile: BenchmarkProfile, output_root: Path) -> tuple[Path, list[str]]:
@@ -184,7 +191,7 @@ def _report_row(bundle: Path) -> dict[str, Any]:
         mode = 'osculating_reconstruction' if state_refresh_count > 0.0 else 'single_arc_predictor'
     target = str(report.get('target', ''))
     cad_anchor_required = bool(target in CAD_ANCHOR_REQUIRED_TARGETS)
-    return {'bundle': str(bundle), 'target': target, 'object': str(report.get('object', {}).get('fullname', '')), 'prediction_mode': mode, 'n_samples': int(dynamics.get('n_samples', 0) or 0), 'horizons_step': dynamics.get('horizons_step', ''), 'state_refresh_count': state_refresh_count, 'state_refresh_segment_days': _float_or_nan(diagnostics.get('state_refresh_segment_days')), 'forecast_tier': str(diagnostics.get('forecast_tier', '')), 'forecast_tier_label': str(diagnostics.get('forecast_tier_label', '')), 'initial_state_source': str(diagnostics.get('initial_state_source', '')), 'state_estimation_method': str(diagnostics.get('state_estimation_method', '')), 'forecast_protocol': str(diagnostics.get('forecast_protocol', '')), 'validation_sample_count': _int_or_zero(diagnostics.get('validation_sample_count', dynamics.get('n_samples', 0))), 'validation_start_jd_tdb': _float_or_nan(diagnostics.get('validation_start_jd_tdb')), 'forecast_cutoff_jd_tdb': _float_or_nan(diagnostics.get('forecast_cutoff_jd_tdb')), 'initial_state_epoch_jd_tdb': _float_or_nan(diagnostics.get('initial_state_epoch_jd_tdb')), 'forecast_origin_leq_cutoff': str(diagnostics.get('forecast_origin_leq_cutoff', '')), 'forecast_origin_to_cutoff_days': _float_or_nan(diagnostics.get('forecast_origin_to_cutoff_days')), 'forecast_lead_time_days': _float_or_nan(diagnostics.get('forecast_lead_time_days')), 'pre_cutoff_arc_days': _float_or_nan(diagnostics.get('pre_cutoff_arc_days')), 'forecast_span_days': _float_or_nan(diagnostics.get('forecast_span_days')), 'future_object_state_use': str(diagnostics.get('future_object_state_use', '')), 'object_state_reference_rows_available_to_integrator': _int_or_zero(diagnostics.get('object_state_reference_rows_available_to_integrator', 0)), 'trust_claim': str(diagnostics.get('trust_claim', '')), 'state_convention_status': str(diagnostics.get('state_convention_status', '')), 'cad_anchor_required': cad_anchor_required, 'cad_anchor_count': _int_or_zero(diagnostics.get('cad_anchor_count', len(dynamics.get('anchor_validation', []) or []))), 'cad_anchor_scored_count': _int_or_zero(diagnostics.get('cad_anchor_scored_count', 0)), 'cad_anchor_gate_applicability': str(diagnostics.get('cad_anchor_gate_applicability', '')), 'sensitivity_sweep_count': _int_or_zero(diagnostics.get('sensitivity_sweep_count', 0)), 'sensitivity_rmse_drift_status': str(diagnostics.get('sensitivity_rmse_drift_status', '')), 'sensitivity_cad_anchor_drift_status': str(diagnostics.get('sensitivity_cad_anchor_drift_status', '')), 'sensitivity_rmse_relative_drift': _float_or_nan(diagnostics.get('sensitivity_rmse_relative_drift')), 'sensitivity_cad_anchor_rmse_relative_drift': _float_or_nan(diagnostics.get('sensitivity_cad_anchor_rmse_relative_drift')), 'benchmark_runtime_status': str(diagnostics.get('benchmark_runtime_status', 'completed')), 'benchmark_failure_kind': str(diagnostics.get('benchmark_failure_kind', '')), 'validation_mae_km': _float_or_nan(dynamics.get('validation_mae_km')), 'validation_rmse_km': _float_or_nan(dynamics.get('validation_rmse_km')), 'nearest_cad_error_km': _float_or_nan(dynamics.get('cad_validation_error_km')), 'cad_anchor_rmse_km': _float_or_nan(diagnostics.get('cad_anchor_integrated_rmse_km'))}
+    return {'position_rmse_km': _float_or_nan(diagnostics.get('position_rmse_km')), 'velocity_rmse_km_s': _float_or_nan(diagnostics.get('velocity_rmse_km_s')), 'integrator_rtol': diagnostics.get('integrator_rtol'), 'integrator_max_step_days': diagnostics.get('integrator_substep_max_days'), 'bundle': str(bundle), 'target': target, 'object': str(report.get('object', {}).get('fullname', '')), 'prediction_mode': mode, 'n_samples': int(dynamics.get('n_samples', 0) or 0), 'horizons_step': dynamics.get('horizons_step', ''), 'state_refresh_count': state_refresh_count, 'state_refresh_segment_days': _float_or_nan(diagnostics.get('state_refresh_segment_days')), 'forecast_tier': str(diagnostics.get('forecast_tier', '')), 'forecast_tier_label': str(diagnostics.get('forecast_tier_label', '')), 'initial_state_source': str(diagnostics.get('initial_state_source', '')), 'state_estimation_method': str(diagnostics.get('state_estimation_method', '')), 'forecast_protocol': str(diagnostics.get('forecast_protocol', '')), 'validation_sample_count': _int_or_zero(diagnostics.get('validation_sample_count', dynamics.get('n_samples', 0))), 'validation_start_jd_tdb': _float_or_nan(diagnostics.get('validation_start_jd_tdb')), 'forecast_cutoff_jd_tdb': _float_or_nan(diagnostics.get('forecast_cutoff_jd_tdb')), 'initial_state_epoch_jd_tdb': _float_or_nan(diagnostics.get('initial_state_epoch_jd_tdb')), 'forecast_origin_leq_cutoff': str(diagnostics.get('forecast_origin_leq_cutoff', '')), 'forecast_origin_to_cutoff_days': _float_or_nan(diagnostics.get('forecast_origin_to_cutoff_days')), 'forecast_lead_time_days': _float_or_nan(diagnostics.get('forecast_lead_time_days')), 'pre_cutoff_arc_days': _float_or_nan(diagnostics.get('pre_cutoff_arc_days')), 'forecast_span_days': _float_or_nan(diagnostics.get('forecast_span_days')), 'future_object_state_use': str(diagnostics.get('future_object_state_use', '')), 'object_state_reference_rows_available_to_integrator': _int_or_zero(diagnostics.get('object_state_reference_rows_available_to_integrator', 0)), 'trust_claim': str(diagnostics.get('trust_claim', '')), 'state_convention_status': str(diagnostics.get('state_convention_status', '')), 'cad_anchor_required': cad_anchor_required, 'cad_anchor_count': _int_or_zero(diagnostics.get('cad_anchor_count', len(dynamics.get('anchor_validation', []) or []))), 'cad_anchor_scored_count': _int_or_zero(diagnostics.get('cad_anchor_scored_count', 0)), 'cad_anchor_gate_applicability': str(diagnostics.get('cad_anchor_gate_applicability', '')), 'sensitivity_sweep_count': _int_or_zero(diagnostics.get('sensitivity_sweep_count', 0)), 'sensitivity_rmse_drift_status': str(diagnostics.get('sensitivity_rmse_drift_status', '')), 'sensitivity_cad_anchor_drift_status': str(diagnostics.get('sensitivity_cad_anchor_drift_status', '')), 'sensitivity_rmse_relative_drift': _float_or_nan(diagnostics.get('sensitivity_rmse_relative_drift')), 'sensitivity_cad_anchor_rmse_relative_drift': _float_or_nan(diagnostics.get('sensitivity_cad_anchor_rmse_relative_drift')), 'benchmark_runtime_status': str(diagnostics.get('benchmark_runtime_status', 'completed')), 'benchmark_failure_kind': str(diagnostics.get('benchmark_failure_kind', '')), 'validation_mae_km': _float_or_nan(dynamics.get('validation_mae_km')), 'validation_rmse_km': _float_or_nan(dynamics.get('validation_rmse_km')), 'nearest_cad_error_km': _float_or_nan(dynamics.get('cad_validation_error_km')), 'cad_anchor_rmse_km': _float_or_nan(diagnostics.get('cad_anchor_integrated_rmse_km'))}
 
 def collect_report_rows(output_root: Path, bundles: list[Path]) -> list[dict[str, Any]]:
     seen: set[Path] = set()
@@ -206,7 +213,7 @@ def _check(scope: str, target: str, mode: str, name: str, value: Any, limit: Any
 
 def _pass_minimum(value: float, limit: float) -> bool | str:
     if not _finite(value):
-        return 'n/a'
+        return False
     return bool(value >= limit)
 
 def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> list[dict[str, Any]]:
@@ -215,10 +222,15 @@ def _row_thresholds(row: dict[str, Any], thresholds: BenchmarkThresholds) -> lis
     scope = str(row['bundle'])
     target = str(row['target'])
     checks = [_check(scope, target, mode, 'benchmark_runtime_status', row.get('benchmark_runtime_status', ''), 'completed', bool(row.get('benchmark_runtime_status', '') == 'completed'))]
+    if tier == 'B':
+        for key, limit in [('position_rmse_km', thresholds.position_rmse_km_max),
+                           ('velocity_rmse_km_s', thresholds.velocity_rmse_km_s_max)]:
+            value = _float_or_nan(row.get(key))
+            checks.append(_check(scope, target, mode, key, value, limit, _pass_metric(value, limit)))
     if tier in {'B'} or mode == 'independent_holdout_forecast':
         future_state_use = str(row.get('future_object_state_use', ''))
         prefix = 'tier_b' if tier == 'B' else 'independent'
-        checks.extend([_check(scope, target, mode, f'{prefix}_no_future_refresh', row['state_refresh_count'], thresholds.independent_holdout_max_state_refresh_count, _pass_metric(row['state_refresh_count'], thresholds.independent_holdout_max_state_refresh_count)), _check(scope, target, mode, f'{prefix}_future_state_use', future_state_use, 'validation_only', bool(future_state_use == 'validation_only')), _check(scope, target, mode, f'{prefix}_single_object_state_reference', row.get('object_state_reference_rows_available_to_integrator', 0), 1, bool(row.get('object_state_reference_rows_available_to_integrator', 0) == 1)), _check(scope, target, mode, f'{prefix}_origin_not_after_cutoff', row.get('forecast_origin_leq_cutoff', ''), True, bool(str(row.get('forecast_origin_leq_cutoff', '')).lower() == 'true')), _check(scope, target, mode, f'{prefix}_holdout_sample_count', row['validation_sample_count'], thresholds.independent_holdout_min_validation_samples, _pass_minimum(float(row['validation_sample_count']), float(thresholds.independent_holdout_min_validation_samples))), _check(scope, target, mode, f'{prefix}_pre_cutoff_arc_days', row['forecast_lead_time_days'], thresholds.independent_holdout_min_lead_days, _pass_minimum(row['forecast_lead_time_days'], thresholds.independent_holdout_min_lead_days)), _check(scope, target, mode, f'{prefix}_forecast_error', row['validation_rmse_km'], thresholds.independent_holdout_validation_rmse_km_max, _pass_metric(row['validation_rmse_km'], thresholds.independent_holdout_validation_rmse_km_max)), _check(scope, target, mode, f'{prefix}_cad_anchor_residual', row['cad_anchor_rmse_km'], thresholds.independent_holdout_cad_anchor_rmse_km_max, _pass_metric(row['cad_anchor_rmse_km'], thresholds.independent_holdout_cad_anchor_rmse_km_max)), _check(scope, target, mode, f'{prefix}_nearest_cad_error', abs(row['nearest_cad_error_km']), thresholds.independent_holdout_nearest_cad_error_km_max, _pass_metric(abs(row['nearest_cad_error_km']), thresholds.independent_holdout_nearest_cad_error_km_max))])
+        checks.extend([_check(scope, target, mode, f'{prefix}_no_future_refresh', row['state_refresh_count'], thresholds.independent_holdout_max_state_refresh_count, _pass_metric(row['state_refresh_count'], thresholds.independent_holdout_max_state_refresh_count)), _check(scope, target, mode, f'{prefix}_future_state_use', future_state_use, 'validation_only', bool(future_state_use == 'validation_only')), _check(scope, target, mode, f'{prefix}_single_object_state_reference', row.get('object_state_reference_rows_available_to_integrator', 0), 1, bool(row.get('object_state_reference_rows_available_to_integrator', 0) == 1)), _check(scope, target, mode, f'{prefix}_origin_not_after_cutoff', row.get('forecast_origin_leq_cutoff', ''), True, bool(str(row.get('forecast_origin_leq_cutoff', '')).lower() == 'true')), _check(scope, target, mode, f'{prefix}_holdout_sample_count', row['validation_sample_count'], thresholds.independent_holdout_min_validation_samples, _pass_minimum(float(row['validation_sample_count']), float(thresholds.independent_holdout_min_validation_samples))), _check(scope, target, mode, f'{prefix}_forecast_horizon_days', row['forecast_lead_time_days'], thresholds.independent_holdout_min_lead_days, _pass_minimum(row['forecast_lead_time_days'], thresholds.independent_holdout_min_lead_days)), _check(scope, target, mode, f'{prefix}_forecast_error', row['validation_rmse_km'], thresholds.independent_holdout_validation_rmse_km_max, _pass_metric(row['validation_rmse_km'], thresholds.independent_holdout_validation_rmse_km_max)), _check(scope, target, mode, f'{prefix}_cad_anchor_residual', row['cad_anchor_rmse_km'], thresholds.independent_holdout_cad_anchor_rmse_km_max, _pass_metric(row['cad_anchor_rmse_km'], thresholds.independent_holdout_cad_anchor_rmse_km_max)), _check(scope, target, mode, f'{prefix}_nearest_cad_error', abs(row['nearest_cad_error_km']), thresholds.independent_holdout_nearest_cad_error_km_max, _pass_metric(abs(row['nearest_cad_error_km']), thresholds.independent_holdout_nearest_cad_error_km_max))])
         if tier == 'B':
             checks.append(_check(scope, target, mode, 'tier_b_initial_state_source', row.get('initial_state_source', ''), 'pre_cutoff_horizons_state', bool(row.get('initial_state_source') == 'pre_cutoff_horizons_state')))
         return checks
@@ -276,7 +288,10 @@ def _drift_thresholds(rows: list[dict[str, Any]], thresholds: BenchmarkThreshold
         grouped.setdefault((str(row['target']), str(row['prediction_mode'])), []).append(row)
     checks: list[dict[str, Any]] = []
     for (target, mode), group in sorted(grouped.items()):
-        if len(group) < 2:
+        signatures = {(r.get('horizons_step'), r.get('integrator_rtol'),
+                       r.get('integrator_max_step_days')) for r in group}
+        if len(signatures) < 2:
+            checks.append(_check(target, target, mode, 'distinct_sensitivity_runs', len(signatures), 2, False))
             continue
         rmse_drift = _relative_spread([row['validation_rmse_km'] for row in group])
         anchor_drift = _relative_spread([row['cad_anchor_rmse_km'] for row in group])
@@ -288,6 +303,13 @@ def evaluate_thresholds(rows: list[dict[str, Any]], thresholds: BenchmarkThresho
     checks: list[dict[str, Any]] = []
     targets = sorted({str(row['target']) for row in rows if row.get('target')})
     if not allow_partial:
+        for target in DEFAULT_TARGETS:
+            available = {r.get('forecast_tier') for r in rows
+                         if str(r.get('target')) == target.target
+                         and r.get('benchmark_runtime_status') == 'completed'}
+            checks.append(_check('benchmark_suite', target.target, 'all',
+                                 'required_profiles', ','.join(sorted(available)), 'A,B',
+                                 {'A', 'B'}.issubset(available)))
         passed = len(targets) >= thresholds.min_completed_targets
         checks.append({'scope': 'benchmark_suite', 'target': ','.join(targets), 'mode': 'all', 'check': 'completed_target_count', 'value': len(targets), 'limit': thresholds.min_completed_targets, 'passed': bool(passed)})
     for row in rows:

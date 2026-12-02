@@ -20,6 +20,47 @@ from tools import benchmark_neos as bench
 FIXTURE_BUNDLE = Path(__file__).parent / "fixtures" / "dense_bundle"
 
 
+def test_convergence_budget_handles_small_errors_and_missing_runs():
+    from tools.convergence_study import mixed_stability
+    assert mixed_stability([1., .1, .01], 1., .15)['passed']
+    assert not mixed_stability([100., 50., 20.], 1., .15)['passed']
+    assert not mixed_stability([1., float('nan'), .01], 1., .15)['passed']
+
+
+def test_time_weighting_does_not_overweight_dense_samples():
+    assert neo._time_average([0, 1, 10], [0, 1, 10]) == pytest.approx(5)
+    assert neo._time_average([0, 5, 10], [0, 5, 10]) == pytest.approx(5)
+
+
+def test_state_interpolation_preserves_flyby_geometry():
+    times = np.array([0., 1.])
+    states = np.array([[-1., 1., 0., 2., 0., 0.], [1., 1., 0., 2., 0., 0.]])
+    assert neo._state_range_at_epoch(times, states, np.zeros((2, 3)), .5) == pytest.approx(neo.AU_KM)
+
+
+def test_suite_requires_both_profiles_and_sensitivity():
+    rows = bench.collect_report_rows(Path('/nonexistent'), [FIXTURE_BUNDLE])
+    checks, passed = bench.evaluate_thresholds(rows, bench.BenchmarkThresholds(), False)
+    assert not passed
+    assert any(c['check'] == 'required_profiles' and not c['passed'] for c in checks)
+    assert any(c['check'] == 'distinct_sensitivity_runs' and not c['passed'] for c in checks)
+
+
+def test_forecast_withholds_unvalidated_uncertainty(tmp_path):
+    diagnostics = {'forecast_tier': 'B'}
+    assert neo._write_uncertainty_propagation(tmp_path, None, None, None, None, [], 128, diagnostics) == ([], [], [])
+    assert diagnostics['forecast_uncertainty_coverage_validated'] is False
+
+
+def test_missing_vector_metrics_cannot_pass_forecast():
+    row = bench.collect_report_rows(Path('/nonexistent'), [FIXTURE_BUNDLE])[0]
+    row['forecast_tier'] = 'B'
+    checks = bench._row_thresholds(row, bench.BenchmarkThresholds())
+    vector_checks = [c for c in checks if c['check'] in {'position_rmse_km', 'velocity_rmse_km_s'}]
+    assert len(vector_checks) == 2
+    assert all(c['passed'] is False for c in vector_checks)
+
+
 
 
 def test_classifier_boundaries() -> None:
@@ -442,7 +483,7 @@ def test_sensitivity_summary_writes_existing_bundle_report(tmp_path: Path) -> No
     assert (tmp_path / "existing_bundle_sensitivity_summary.csv").exists()
 
 
-def test_benchmark_thresholds_pass_fixture_bundle(tmp_path: Path) -> None:
+def test_benchmark_thresholds_pass_fixture_bundle_requires_sensitivity(tmp_path: Path) -> None:
     script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
     subprocess.run(
         [
@@ -455,11 +496,12 @@ def test_benchmark_thresholds_pass_fixture_bundle(tmp_path: Path) -> None:
             str(tmp_path),
             "--allow-partial",
         ],
-        check=True,
+        check=False,
     )
     report = json.loads((tmp_path / "threshold_report.json").read_text(encoding="utf-8"))
-    assert report["passed"] is True
+    assert report["passed"] is False
     assert (tmp_path / "benchmark_summary.csv").exists()
+
 
 
 def test_benchmark_thresholds_fail_hard_limit(tmp_path: Path) -> None:
@@ -486,7 +528,7 @@ def test_benchmark_thresholds_fail_hard_limit(tmp_path: Path) -> None:
     assert report["passed"] is False
 
 
-def test_benchmark_independent_holdout_gates_accept_fixture(tmp_path: Path) -> None:
+def test_benchmark_independent_holdout_gates_accept_fixture_requires_sensitivity(tmp_path: Path) -> None:
     script = Path(__file__).parents[1] / "tools" / "benchmark_neos.py"
     bundle = tmp_path / "independent_bundle"
     bundle.mkdir()
@@ -523,10 +565,11 @@ def test_benchmark_independent_holdout_gates_accept_fixture(tmp_path: Path) -> N
             str(thresholds),
             "--allow-partial",
         ],
-        check=True,
+        check=False,
     )
     threshold_report = json.loads((tmp_path / "eval" / "threshold_report.json").read_text(encoding="utf-8"))
-    assert threshold_report["passed"] is True
+    assert threshold_report["passed"] is False
+
 
 
 def test_benchmark_independent_holdout_gates_reject_future_refresh(tmp_path: Path) -> None:
